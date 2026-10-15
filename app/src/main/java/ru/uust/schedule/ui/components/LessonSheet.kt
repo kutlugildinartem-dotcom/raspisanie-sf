@@ -24,7 +24,24 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AttachFile
 import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material3.AlertDialog
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.material.icons.rounded.EditNote
+import androidx.compose.material.icons.rounded.Event
+import androidx.compose.material.icons.rounded.TaskAlt
+import androidx.compose.material3.DatePicker
+import androidx.compose.material3.DatePickerDefaults
+import androidx.compose.material3.DatePickerDialog
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.SelectableDates
+import androidx.compose.material3.rememberDatePickerState
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
@@ -50,7 +67,13 @@ import ru.uust.schedule.domain.Lesson
 import ru.uust.schedule.ui.theme.LocalPalette
 import java.time.LocalDate
 
-/** Окно пары: домашка, срок, файлы и оценка. */
+/**
+ * Окно пары: домашка, срок, файлы и оценка.
+ *
+ * Разбито на карточки-разделы с заголовками («Что задали», «Срок сдачи»,
+ * «Файлы», «Итог»): раньше поля шли сплошным столбцом, и было непонятно,
+ * где кончается одно и начинается другое.
+ */
 @Composable
 fun LessonSheet(
     lesson: Lesson,
@@ -68,7 +91,12 @@ fun LessonSheet(
     val palette = LocalPalette.current
     val context = LocalContext.current
 
-    var homework by remember { mutableStateOf(record?.homework.orEmpty()) }
+    // TextFieldValue, а не String: быстрые шаблоны дописывают строку и
+    // должны оставлять курсор в её конце, чтобы можно было сразу печатать.
+    var homework by remember {
+        val text = record?.homework.orEmpty()
+        mutableStateOf(TextFieldValue(text, TextRange(text.length)))
+    }
     var done by remember { mutableStateOf(record?.homeworkDone ?: false) }
     var grade by remember { mutableStateOf(record?.grade ?: 0) }
     var due by remember { mutableStateOf(record?.dueDate.orEmpty()) }
@@ -81,6 +109,7 @@ fun LessonSheet(
     }
 
     val isPastDay = date <= today
+    val isNew = record?.homework.isNullOrBlank()
 
     // Постоянное разрешение обязательно: без него ссылка на файл протухнет
     // после перезапуска телефона, и вложение станет битым.
@@ -97,88 +126,255 @@ fun LessonSheet(
         }
     }
 
-    AlertDialog(
+    Dialog(
         onDismissRequest = onDismiss,
-        containerColor = palette.surfaceHigh,
-        titleContentColor = palette.textPrimary,
-        textContentColor = palette.textSecondary,
-        title = {
-            Column {
-                Text(lesson.subject, style = MaterialTheme.typography.titleMedium)
-                Spacer(Modifier.height(3.dp))
-                Text(
-                    listOfNotNull(
-                        DayLogic.title(date, today),
-                        lesson.timeRange.ifBlank { null },
-                        lesson.room.ifBlank { null },
-                    ).joinToString(" · "),
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = palette.textMuted,
-                )
-            }
-        },
-        text = {
-            Column(Modifier.verticalScroll(rememberScrollState())) {
-                OutlinedTextField(
-                    value = homework,
-                    onValueChange = { homework = it },
-                    modifier = Modifier.fillMaxWidth(),
-                    label = { Text("Домашнее задание", color = palette.textMuted) },
-                    placeholder = { Text("Что задали", color = palette.textMuted) },
-                    minLines = 3,
-                    shape = RoundedCornerShape(14.dp),
-                    colors = textFieldColors(),
-                )
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        Column(
+            Modifier
+                .padding(horizontal = 16.dp, vertical = 24.dp)
+                .widthIn(max = 520.dp)
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(28.dp))
+                .background(palette.surfaceHigh)
+                .imePadding(),
+        ) {
+            SheetHeader(
+                overline = if (isNew) "Новое домашнее задание" else "Домашнее задание",
+                title = lesson.subject,
+                meta = listOfNotNull(
+                    DayLogic.title(date, today),
+                    lesson.timeRange.ifBlank { null },
+                    lesson.room.ifBlank { null },
+                    lesson.type.ifBlank { null },
+                ).joinToString(" · "),
+                onClose = onDismiss,
+            )
 
-                // Срок и файлы видны сразу, ещё до того, как набран текст задания.
-                Spacer(Modifier.height(12.dp))
-                DueDatePicker(
-                    due = due,
-                    today = today,
-                    upcomingLessonDates = upcomingLessonDates,
-                    onPick = { due = it },
-                )
-
-                Spacer(Modifier.height(14.dp))
-                AttachmentsSection(
-                    attachments = attachments,
-                    onAdd = { picker.launch(arrayOf("*/*")) },
-                    onOpen = { uri -> openFile(context, uri) },
-                    onRemove = onDetach,
-                )
-
-                if (homework.isNotBlank()) {
-                    Spacer(Modifier.height(12.dp))
-                    DoneRow(done) { done = !done }
-                }
-
-                if (isPastDay) {
-                    Spacer(Modifier.height(16.dp))
-                    Text(
-                        "Оценка",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = palette.textMuted,
+            // Разделы прокручиваются, а шапка и кнопки остаются на месте:
+            // «Сохранить» видно всегда, даже с открытой клавиатурой.
+            Column(
+                Modifier
+                    .weight(1f, fill = false)
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 16.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                SectionCard {
+                    SectionHeader(Icons.Rounded.EditNote, "Что задали")
+                    Spacer(Modifier.height(10.dp))
+                    OutlinedTextField(
+                        value = homework,
+                        onValueChange = { homework = it },
+                        modifier = Modifier.fillMaxWidth(),
+                        placeholder = {
+                            Text("Например: задачи 3–7, параграф 4", color = palette.textMuted)
+                        },
+                        minLines = 3,
+                        shape = RoundedCornerShape(14.dp),
+                        colors = textFieldColors(),
                     )
-                    Spacer(Modifier.height(9.dp))
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        GradeOption("—", grade == 0) { grade = 0 }
-                        (2..5).forEach { value ->
-                            GradeOption(value.toString(), grade == value) { grade = value }
+                    Spacer(Modifier.height(10.dp))
+                    Row(
+                        Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        QUICK_TEMPLATES.forEach { template ->
+                            Chip(
+                                text = "+ $template",
+                                selected = false,
+                                onClick = { homework = appendLine(homework, "$template: ") },
+                            )
                         }
                     }
                 }
 
+                SectionCard {
+                    SectionHeader(Icons.Rounded.Event, "Срок сдачи")
+                    Spacer(Modifier.height(10.dp))
+                    DueDatePicker(
+                        due = due,
+                        today = today,
+                        upcomingLessonDates = upcomingLessonDates,
+                        onPick = { due = it },
+                    )
+                }
+
+                SectionCard {
+                    AttachmentsSection(
+                        attachments = attachments,
+                        onAdd = { picker.launch(arrayOf("*/*")) },
+                        onOpen = { uri -> openFile(context, uri) },
+                        onRemove = onDetach,
+                    )
+                    if (attachments.isEmpty()) {
+                        Spacer(Modifier.height(8.dp))
+                        Text(
+                            "Методичка, фото доски, условие задачи",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = palette.textMuted,
+                        )
+                    }
+                }
+
+                // Отметка «сделано» нужна только когда есть что отмечать,
+                // а оценку ставят за уже прошедшую пару.
+                val showDone = homework.text.isNotBlank()
+                if (showDone || isPastDay) {
+                    SectionCard {
+                        SectionHeader(Icons.Rounded.TaskAlt, "Итог")
+                        if (showDone) {
+                            Spacer(Modifier.height(10.dp))
+                            DoneRow(done) { done = !done }
+                        }
+                        if (isPastDay) {
+                            Spacer(Modifier.height(12.dp))
+                            Text(
+                                "Оценка за пару",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = palette.textMuted,
+                            )
+                            Spacer(Modifier.height(8.dp))
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                GradeOption("—", grade == 0) { grade = 0 }
+                                (2..5).forEach { value ->
+                                    GradeOption(value.toString(), grade == value) { grade = value }
+                                }
+                            }
+                        }
+                    }
+                }
             }
-        },
-        confirmButton = {
-            TextButton(onClick = { onSave(homework.trim(), done, grade, due) }) {
-                Text("Сохранить", color = palette.accent, fontWeight = FontWeight.Bold)
+
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .padding(start = 12.dp, end = 16.dp, top = 14.dp, bottom = 16.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                TextButton(onClick = onDismiss) { Text("Отмена", color = palette.textMuted) }
+                Spacer(Modifier.weight(1f))
+                Box(
+                    Modifier
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(palette.accent)
+                        .clickable { onSave(homework.text.trim(), done, grade, due) }
+                        .padding(horizontal = 26.dp, vertical = 13.dp),
+                ) {
+                    Text(
+                        "Сохранить",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = palette.onAccent,
+                        fontWeight = FontWeight.Bold,
+                    )
+                }
             }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) { Text("Отмена", color = palette.textMuted) }
-        },
+        }
+    }
+}
+
+/** Частые виды заданий: одним нажатием вместо набора на клавиатуре. */
+private val QUICK_TEMPLATES =
+    listOf("Задачи", "Конспект", "Прочитать", "Лабораторная", "Доклад", "Подготовиться к опросу")
+
+/** Дописывает строку с новой строки и ставит курсор в её конец. */
+private fun appendLine(value: TextFieldValue, line: String): TextFieldValue {
+    val base = value.text.trimEnd()
+    val text = if (base.isEmpty()) line else base + "\n" + line
+    return TextFieldValue(text, TextRange(text.length))
+}
+
+@Composable
+private fun SheetHeader(overline: String, title: String, meta: String, onClose: () -> Unit) {
+    val palette = LocalPalette.current
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .padding(start = 20.dp, end = 8.dp, top = 18.dp, bottom = 14.dp),
+        verticalAlignment = Alignment.Top,
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text(
+                overline.uppercase(),
+                style = MaterialTheme.typography.labelSmall,
+                color = palette.accent,
+                fontWeight = FontWeight.Bold,
+            )
+            Spacer(Modifier.height(4.dp))
+            Text(
+                title,
+                style = MaterialTheme.typography.titleLarge,
+                color = palette.textPrimary,
+                fontWeight = FontWeight.Bold,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (meta.isNotBlank()) {
+                Spacer(Modifier.height(3.dp))
+                Text(meta, style = MaterialTheme.typography.bodyMedium, color = palette.textMuted)
+            }
+        }
+        Box(
+            Modifier
+                .size(40.dp)
+                .clip(CircleShape)
+                .quietClickable(onClose),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                Icons.Rounded.Close, "Закрыть",
+                tint = palette.textMuted, modifier = Modifier.size(20.dp),
+            )
+        }
+    }
+}
+
+/**
+ * Раздел окна — «углубление» цветом фона экрана, без рамки. Не surface:
+ * чипы, кнопки оценок и строки файлов внутри сами залиты surface и
+ * слились бы с карточкой.
+ */
+@Composable
+private fun SectionCard(content: @Composable ColumnScope.() -> Unit) {
+    val palette = LocalPalette.current
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(20.dp))
+            .background(palette.background)
+            .padding(14.dp),
+        content = content,
     )
+}
+
+/** Заголовок раздела: иконка + название, справа — необязательное действие. */
+@Composable
+internal fun SectionHeader(
+    icon: ImageVector,
+    title: String,
+    trailing: (@Composable () -> Unit)? = null,
+) {
+    val palette = LocalPalette.current
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Box(
+            Modifier
+                .size(28.dp)
+                .clip(RoundedCornerShape(9.dp))
+                .background(palette.tint(0.14f)),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(icon, null, tint = palette.accent, modifier = Modifier.size(17.dp))
+        }
+        Spacer(Modifier.width(10.dp))
+        Text(
+            title,
+            style = MaterialTheme.typography.titleSmall,
+            color = palette.textPrimary,
+            fontWeight = FontWeight.Bold,
+            modifier = Modifier.weight(1f),
+        )
+        trailing?.invoke()
+    }
 }
 
 /**
@@ -186,7 +382,11 @@ fun LessonSheet(
  * пары по этому предмету, как только становится известно, когда она:
  * «к следующей паре» без даты ничего не говорит о том, сколько дней есть
  * на самом деле, а именно это интересует в первую очередь.
+ *
+ * «Другая дата» — для заданий на несколько недель (курсовая, доклад к
+ * конкретному семинару), которые сдают не к ближайшей паре.
  */
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun DueDatePicker(
     due: String,
@@ -195,6 +395,7 @@ private fun DueDatePicker(
     onPick: (String) -> Unit,
 ) {
     val palette = LocalPalette.current
+    var calendarOpen by remember { mutableStateOf(false) }
     val options = remember(upcomingLessonDates) {
         buildList {
             upcomingLessonDates.getOrNull(0)?.let {
@@ -208,10 +409,10 @@ private fun DueDatePicker(
             if (upcomingLessonDates.isEmpty()) add("" to "К следующей паре")
         }
     }
+    val dueDate = runCatching { LocalDate.parse(due) }.getOrNull()
+    val isCustom = dueDate != null && options.none { it.first == due }
 
     Column {
-        Text("Сдать к паре", style = MaterialTheme.typography.labelMedium, color = palette.textMuted)
-        Spacer(Modifier.height(8.dp))
         Row(
             Modifier.horizontalScroll(rememberScrollState()),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -219,6 +420,57 @@ private fun DueDatePicker(
             options.forEach { (value, label) ->
                 Chip(text = label, selected = due == value, onClick = { onPick(value) })
             }
+            Chip(
+                text = if (isCustom) DayLogic.formatDate(dueDate!!) else "Другая дата…",
+                selected = isCustom,
+                onClick = { calendarOpen = true },
+            )
+        }
+
+        // Итог одной строкой: день недели, дата и сколько осталось.
+        Spacer(Modifier.height(10.dp))
+        Text(
+            if (dueDate != null) {
+                "Сдать: ${DayLogic.fullDay(dueDate)}, ${DayLogic.formatDate(dueDate)} — " +
+                    daysHint(dueDate, today)
+            } else {
+                "Дата появится, когда подгрузится расписание"
+            },
+            style = MaterialTheme.typography.bodyMedium,
+            color = if (dueDate != null) palette.textSecondary else palette.textMuted,
+        )
+    }
+
+    if (calendarOpen) {
+        // DatePicker работает в миллисекундах UTC-полуночи — переводим через UTC,
+        // иначе в часовых поясах восточнее Гринвича дата съезжает на день.
+        val utc = java.time.ZoneOffset.UTC
+        val toDate = { millis: Long -> java.time.Instant.ofEpochMilli(millis).atZone(utc).toLocalDate() }
+        val state = rememberDatePickerState(
+            initialSelectedDateMillis = (dueDate ?: today).atStartOfDay(utc).toInstant().toEpochMilli(),
+            selectableDates = object : SelectableDates {
+                // Срок в прошлом смысла не имеет — такие дни недоступны.
+                override fun isSelectableDate(utcTimeMillis: Long) = !toDate(utcTimeMillis).isBefore(today)
+                override fun isSelectableYear(year: Int) = year >= today.year
+            },
+        )
+        val colors = DatePickerDefaults.colors(containerColor = palette.surfaceHigh)
+        DatePickerDialog(
+            onDismissRequest = { calendarOpen = false },
+            colors = colors,
+            confirmButton = {
+                TextButton(onClick = {
+                    state.selectedDateMillis?.let { onPick(toDate(it).toString()) }
+                    calendarOpen = false
+                }) { Text("Готово", color = palette.accent, fontWeight = FontWeight.Bold) }
+            },
+            dismissButton = {
+                TextButton(onClick = { calendarOpen = false }) {
+                    Text("Отмена", color = palette.textMuted)
+                }
+            },
+        ) {
+            DatePicker(state = state, colors = colors, showModeToggle = false)
         }
     }
 }
@@ -292,9 +544,7 @@ internal fun AttachmentsSection(
     val palette = LocalPalette.current
 
     Column {
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            Text("Файлы", style = MaterialTheme.typography.labelMedium, color = palette.textMuted)
-            Spacer(Modifier.weight(1f))
+        SectionHeader(Icons.Rounded.AttachFile, "Файлы") {
             Row(
                 Modifier
                     .clip(RoundedCornerShape(11.dp))
@@ -303,13 +553,8 @@ internal fun AttachmentsSection(
                     .padding(horizontal = 11.dp, vertical = 7.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Icon(
-                    Icons.Rounded.AttachFile, null,
-                    tint = palette.accent, modifier = Modifier.size(15.dp),
-                )
-                Spacer(Modifier.width(5.dp))
                 Text(
-                    "Прикрепить",
+                    "+ Прикрепить",
                     style = MaterialTheme.typography.labelLarge,
                     color = palette.accent,
                 )
