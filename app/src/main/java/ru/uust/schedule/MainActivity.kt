@@ -89,6 +89,13 @@ class MainActivity : ComponentActivity() {
 
     /** Нажатие на напоминание о домашке открывает окно этого задания. */
     private fun handleHomeworkIntent(intent: android.content.Intent?) {
+        intent?.getStringExtra(ru.uust.schedule.work.LessonNotifier.EXTRA_OPEN_DATE)
+            ?.let { runCatching { java.time.LocalDate.parse(it) }.getOrNull() }
+            ?.let { date ->
+                vm.openDateFromNotification(date)
+                intent.removeExtra(ru.uust.schedule.work.LessonNotifier.EXTRA_OPEN_DATE)
+                return
+            }
         val subject = intent?.getStringExtra(ru.uust.schedule.work.HomeworkReminder.EXTRA_SUBJECT) ?: return
         val date = intent.getStringExtra(ru.uust.schedule.work.HomeworkReminder.EXTRA_LESSON_DATE)
             ?.let { runCatching { java.time.LocalDate.parse(it) }.getOrNull() } ?: return
@@ -114,6 +121,10 @@ private fun MainShell(vm: ScheduleViewModel) {
     val openHomework by vm.openHomework.collectAsStateWithLifecycle()
     androidx.compose.runtime.LaunchedEffect(openHomework) {
         if (openHomework != null) tab = Tab.Homework
+    }
+    val openScheduleRequests by vm.openScheduleRequests.collectAsStateWithLifecycle()
+    androidx.compose.runtime.LaunchedEffect(openScheduleRequests) {
+        if (openScheduleRequests > 0) tab = Tab.Schedule
     }
 
     Scaffold(

@@ -196,7 +196,7 @@ internal class WeekData(
                     // Воскресенье показываем, только если в нём есть пары.
                     if (date.dayOfWeek == DayOfWeek.SUNDAY && lessons.isEmpty()) continue
                     add(WeekRow.Day(date))
-                    if (lessons.isEmpty()) add(WeekRow.Note("Пар нет"))
+                    if (lessons.isEmpty()) add(WeekRow.Note("Занятий нет"))
                     else lessons.forEach { add(WeekRow.Item(date, it)) }
                 }
             }

@@ -123,6 +123,21 @@ class ScheduleViewModel(app: Application) : AndroidViewModel(app) {
         _selectedDate.value = DayLogic.skipSunday(date)
     }
 
+    private val _openScheduleRequests = kotlinx.coroutines.flow.MutableStateFlow(0)
+    /** Растёт на 1 при каждом переходе на дату из уведомления — экран переключается на расписание. */
+    val openScheduleRequests: StateFlow<Int> = _openScheduleRequests
+
+    /**
+     * Открыть расписание на [date] по нажатию на уведомление. Дата помечается
+     * выбранной, иначе при холодном старте её перезаписал бы день по умолчанию,
+     * который ставится, когда подгружаются настройки.
+     */
+    fun openDateFromNotification(date: LocalDate) {
+        dateInitialized = true
+        _selectedDate.value = DayLogic.skipSunday(date)
+        _openScheduleRequests.value += 1
+    }
+
     /** Подтягивает текущую и следующую неделю. [silent] — не показывать спиннер, если кеш уже есть. */
     fun refresh(silent: Boolean = false, force: Boolean = false) {
         val groupId = settings.value.groupId

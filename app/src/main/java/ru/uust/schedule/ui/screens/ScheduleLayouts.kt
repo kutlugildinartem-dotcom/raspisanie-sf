@@ -93,7 +93,7 @@ fun DayLayout(date: LocalDate, day: DaySchedule?, data: LayoutData, loading: Boo
 
     if (lessons.isEmpty()) {
         Column(Modifier.padding(horizontal = 20.dp)) {
-            EmptyDayCard(if (day == null && loading) "Загружаем…" else "Пар нет")
+            EmptyDayCard(if (day == null && loading) "Загружаем…" else "Занятий нет")
         }
         return
     }
@@ -109,10 +109,9 @@ fun DayLayout(date: LocalDate, day: DaySchedule?, data: LayoutData, loading: Boo
 }
 
 /**
- * Лента: все дни подряд с заголовками.
- *
- * Пустые дни пропускаются — в непрерывном списке заголовок «Пар нет»
- * только отодвигал бы вниз то, ради чего список открыли.
+ * Лента: все дни недели подряд с заголовками. День без пар тоже показан —
+ * заголовком с днём недели и строкой «Занятий нет», иначе он просто
+ * пропадал из списка и было непонятно, куда делся день.
  *
  * На текущей неделе лента сама открывается на сегодняшнем дне — не хочется
  * каждый раз долистывать понедельник-четверг, чтобы увидеть пятницу.
@@ -121,10 +120,10 @@ fun DayLayout(date: LocalDate, day: DaySchedule?, data: LayoutData, loading: Boo
  */
 @Composable
 fun FeedLayout(days: List<DaySchedule>, data: LayoutData, weekMonday: LocalDate) {
-    val withLessons = days.filter { it.realLessons.isNotEmpty() }
+    val withLessons = remember(days, weekMonday) { fullWeek(days, weekMonday) }
 
     if (withLessons.isEmpty()) {
-        Column(Modifier.padding(horizontal = 20.dp)) { EmptyDayCard("Пар нет") }
+        Column(Modifier.padding(horizontal = 20.dp)) { EmptyDayCard("Нет расписания на эту неделю") }
         return
     }
 
@@ -153,6 +152,9 @@ fun FeedLayout(days: List<DaySchedule>, data: LayoutData, weekMonday: LocalDate)
             item(key = "h-${day.isoDate}") {
                 DayDivider(date, data.today, day.realLessons.size)
             }
+            if (day.realLessons.isEmpty()) {
+                item(key = "e-${day.isoDate}") { NoClassesRow() }
+            }
             items(day.realLessons, key = { "${day.isoDate}-${it.number}" }) { lesson ->
                 LessonEntry(date, lesson, data)
             }
@@ -160,16 +162,35 @@ fun FeedLayout(days: List<DaySchedule>, data: LayoutData, weekMonday: LocalDate)
     }
 }
 
-/** Плоский индекс элемента-заголовка каждого дня — нужен, чтобы проскроллить к нему напрямую. */
+/**
+ * Плоский индекс элемента-заголовка каждого дня — нужен, чтобы проскроллить
+ * к нему напрямую. День без пар занимает заголовок и строку «Занятий нет».
+ */
 internal fun headerIndices(days: List<DaySchedule>): Map<LocalDate, Int> {
     val result = mutableMapOf<LocalDate, Int>()
     var index = 0
     days.forEach { day ->
         val date = runCatching { LocalDate.parse(day.isoDate) }.getOrNull()
         if (date != null) result[date] = index
-        index += 1 + day.realLessons.size
+        index += 1 + day.realLessons.size.coerceAtLeast(1)
     }
     return result
+}
+
+/**
+ * Вся неделя с понедельника: дни, которых нет в кеше (сайт не присылает
+ * выходные), достраиваются пустыми. Воскресенье — только если в нём есть
+ * пары. Пустой список значит, что неделя ещё не загружена вовсе.
+ */
+internal fun fullWeek(days: List<DaySchedule>, monday: LocalDate): List<DaySchedule> {
+    if (days.isEmpty()) return emptyList()
+    val byDate = days.associateBy { it.isoDate }
+    return (0..6).mapNotNull { offset ->
+        val date = monday.plusDays(offset.toLong())
+        val day = byDate[date.toString()]
+            ?: DaySchedule(isoDate = date.toString(), dayName = "", lessons = emptyList())
+        if (date.dayOfWeek == java.time.DayOfWeek.SUNDAY && day.realLessons.isEmpty()) null else day
+    }
 }
 
 /**
@@ -180,10 +201,10 @@ internal fun headerIndices(days: List<DaySchedule>): Map<LocalDate, Int> {
  */
 @Composable
 fun GridLayout(days: List<DaySchedule>, data: LayoutData, weekMonday: LocalDate) {
-    val withLessons = days.filter { it.realLessons.isNotEmpty() }
+    val withLessons = remember(days, weekMonday) { fullWeek(days, weekMonday) }
 
     if (withLessons.isEmpty()) {
-        Column(Modifier.padding(horizontal = 20.dp)) { EmptyDayCard("Пар нет") }
+        Column(Modifier.padding(horizontal = 20.dp)) { EmptyDayCard("Нет расписания на эту неделю") }
         return
     }
 
@@ -210,6 +231,9 @@ fun GridLayout(days: List<DaySchedule>, data: LayoutData, weekMonday: LocalDate)
 
             item(key = "h-${day.isoDate}", span = { GridItemSpan(maxLineSpan) }) {
                 DayDivider(date, data.today, day.realLessons.size)
+            }
+            if (day.realLessons.isEmpty()) {
+                item(key = "e-${day.isoDate}", span = { GridItemSpan(maxLineSpan) }) { NoClassesRow() }
             }
             items(day.realLessons, key = { "${day.isoDate}-${it.number}" }) { lesson ->
                 val note = data.notes[lesson.subject]
@@ -248,7 +272,8 @@ private fun DayDivider(date: LocalDate, today: LocalDate, count: Int) {
                 color = if (isToday) palette.accent else palette.textPrimary,
             )
             Text(
-                "${DayLogic.fullDay(date)}, ${DayLogic.formatDate(date)} · $count пар",
+                "${DayLogic.fullDay(date)}, ${DayLogic.formatDate(date)}" +
+                    if (count > 0) " · $count ${lessonsWord(count)}" else "",
                 style = MaterialTheme.typography.bodyMedium,
                 color = palette.textMuted,
             )
@@ -268,6 +293,32 @@ private fun DayDivider(date: LocalDate, today: LocalDate, count: Int) {
                 )
             }
         }
+    }
+}
+
+/** 1 пара, 2 пары, 5 пар. */
+private fun lessonsWord(n: Int): String {
+    val mod100 = n % 100
+    val mod10 = n % 10
+    return when {
+        mod100 in 11..14 -> "пар"
+        mod10 == 1 -> "пара"
+        mod10 in 2..4 -> "пары"
+        else -> "пар"
+    }
+}
+
+/** Строка под заголовком дня, в который нет пар. */
+@Composable
+private fun NoClassesRow() {
+    val palette = LocalPalette.current
+    Card(Modifier.fillMaxWidth()) {
+        Text(
+            "Занятий нет",
+            style = MaterialTheme.typography.titleMedium,
+            color = palette.textSecondary,
+            modifier = Modifier.padding(horizontal = 18.dp, vertical = 16.dp),
+        )
     }
 }
 

@@ -506,6 +506,7 @@ class HeaderIndicesTest {
 
         assertEquals(0, indices[LocalDate.of(2026, 9, 21)])
         assertEquals(3, indices[LocalDate.of(2026, 9, 22)])
-        assertEquals(4, indices[LocalDate.of(2026, 9, 23)])
+        // Пустой день — заголовок и строка «Занятий нет»: 3 + 2 = 5.
+        assertEquals(5, indices[LocalDate.of(2026, 9, 23)])
     }
 }

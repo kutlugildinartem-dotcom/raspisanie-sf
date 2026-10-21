@@ -316,7 +316,7 @@ private class DayStackFactory(
             views.setViewVisibility(R.id.item_empty, View.VISIBLE)
             views.setTextViewText(
                 R.id.item_empty,
-                if (item.day == null) "Нет данных" else "Пар нет",
+                if (item.day == null) "Нет данных" else "Занятий нет",
             )
             views.setTextColor(R.id.item_empty, palette.textSecondary.toArgb())
             views.sp(R.id.item_empty, 20f * textScale)

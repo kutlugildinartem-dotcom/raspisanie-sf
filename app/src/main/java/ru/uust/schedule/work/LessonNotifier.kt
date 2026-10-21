@@ -162,14 +162,17 @@ object LessonNotifier {
     }
 
     /** Расписание на уже показанные дни поменялось — время, кабинет или отмена. */
+    /** По нажатию приложение открывается на первом изменённом дне. */
     fun showScheduleChanged(context: Context, dates: List<LocalDate>) {
         ensureChannel(context)
+        val first = dates.min()
+        val firstLabel = ru.uust.schedule.domain.DayLogic.formatDate(first)
         val text = if (dates.size == 1) {
-            "Изменения на " + ru.uust.schedule.domain.DayLogic.formatDate(dates.first())
+            "Изменения на $firstLabel"
         } else {
-            "Изменения на ${dates.size} дней"
+            "Изменения на ${dates.size} дн., ближайшее — $firstLabel"
         }
-        notify(context, NOTIF_ID_CHANGES, "Расписание изменилось", text)
+        notify(context, NOTIF_ID_CHANGES, "Расписание изменилось", text, openDate = first)
     }
 
     /** Сайт часто публикует следующую неделю не сразу — сообщаем, когда это случилось. */
@@ -178,11 +181,18 @@ object LessonNotifier {
         notify(context, NOTIF_ID_NEXT_WEEK, "Добавлено расписание на след. неделю", "Можно посмотреть в приложении")
     }
 
-    private fun notify(context: Context, id: Int, title: String, text: String) {
+    private fun notify(
+        context: Context,
+        id: Int,
+        title: String,
+        text: String,
+        openDate: LocalDate? = null,
+    ) {
         val open = PendingIntent.getActivity(
             context, id,
             Intent(context, MainActivity::class.java)
-                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP),
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                .apply { openDate?.let { putExtra(EXTRA_OPEN_DATE, it.toString()) } },
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
         val notification = NotificationCompat.Builder(context, CHANNEL_UPDATES_ID)
@@ -196,6 +206,8 @@ object LessonNotifier {
         runCatching { NotificationManagerCompat.from(context).notify(id, notification) }
     }
 
+    /** Дата, на которой открыть расписание по нажатию на уведомление. */
+    const val EXTRA_OPEN_DATE = "open_date"
     const val EXTRA_SUBJECT = "subject"
     const val EXTRA_ROOM = "room"
     const val EXTRA_TIME = "time"

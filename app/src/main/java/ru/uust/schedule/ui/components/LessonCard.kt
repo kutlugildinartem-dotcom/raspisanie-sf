@@ -291,7 +291,7 @@ private fun HomeworkStrip(text: String, accent: Color, done: Boolean) {
 
 /** День без пар. Спокойная плашка, не восклицательный знак. */
 @Composable
-fun EmptyDayCard(text: String = "Пар нет", modifier: Modifier = Modifier) {
+fun EmptyDayCard(text: String = "Занятий нет", modifier: Modifier = Modifier) {
     val palette = LocalPalette.current
     Card(modifier.fillMaxWidth()) {
         Column(
