@@ -1,0 +1,8 @@
+{
+  "packageName": "ru.uust.schedule.next",
+  "version": "1.28",
+  "versionCode": 30,
+  "apkSize": 2113917,
+  "apkSha256": "1f7bfa46cd4c1d65aba08c003a4f678164ab0d14467d1e1492e05d92fb5efa56",
+  "notes": "Недавние группы, расписание преподавателей и кабинетов, переход к дате и ускоренная синхронизация."
+}
