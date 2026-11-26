@@ -141,7 +141,7 @@ class ScheduleViewModel(app: Application) : AndroidViewModel(app) {
      * Одна дата — один источник правды, откатывать больше нечему.
      */
     fun shiftWeek(delta: Int) {
-        _selectedDate.value = DayLogic.skipSunday(_selectedDate.value.plusWeeks(delta.toLong()))
+        _selectedDate.value = _selectedDate.value.plusWeeks(delta.toLong())
     }
 
     fun shiftDay(delta: Int) {
