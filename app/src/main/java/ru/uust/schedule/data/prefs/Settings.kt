@@ -63,7 +63,7 @@ data class AppSettings(
     val notifyNextWeekAdded: Boolean = false,
     val onboarded: Boolean = false,
     val layout: ScheduleLayout = ScheduleLayout.Day,
-    /** Когда последний раз проверяли обновление приложения — гасит проверки чаще раза в день. */
+    /** Время последней успешной проверки обновления. */
     val lastUpdateCheckAt: Long = 0L,
     /** Версия релиза, которую пользователь явно закрыл — не показывать баннер снова для неё же. */
     val dismissedUpdateVersion: String = "",

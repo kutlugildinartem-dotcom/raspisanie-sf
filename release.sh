@@ -62,12 +62,42 @@ fi
 mkdir -p updates
 OUT="updates/RaspisanieSF-Next-$VERSION.apk"
 cp "$APK" "$OUT"
-python3 - "$OUT" "$PACKAGE" "$VERSION" "$NEXT_CODE" "$NOTES" <<'PY'
+
+PREVIOUS="updates/RaspisanieSF-Next-$CURRENT_VERSION.apk"
+PATCH=""
+if [[ -f "$PREVIOUS" ]]; then
+    CACHE_DIR="${GRADLE_USER_HOME:-$HOME/.gradle}/caches/modules-2/files-2.1"
+    find_jar() { find "$CACHE_DIR" -name "$1" -print -quit 2>/dev/null || true; }
+    JBSDIFF=$(find_jar 'jbsdiff-1.0.jar')
+    COMPRESS=$(find_jar 'commons-compress-1.26.0.jar')
+    IO=$(find_jar 'commons-io-*.jar')
+    if [[ -n "$JBSDIFF" && -n "$COMPRESS" && -n "$IO" ]]; then
+        PATCH_TOOLS=$(mktemp -d)
+        trap 'rm -rf "$PATCH_TOOLS"' EXIT
+        if command -v cygpath >/dev/null 2>&1; then
+            CLASSPATH="$(cygpath -w "$JBSDIFF");$(cygpath -w "$COMPRESS");$(cygpath -w "$IO")"
+            TOOL_CLASSPATH="$(cygpath -w "$PATCH_TOOLS");$CLASSPATH"
+        else
+            CLASSPATH="$JBSDIFF:$COMPRESS:$IO"
+            TOOL_CLASSPATH="$PATCH_TOOLS:$CLASSPATH"
+        fi
+        PATCH_CANDIDATE="updates/RaspisanieSF-Next-$VERSION-patch.bin"
+        if javac -cp "$CLASSPATH" -d "$PATCH_TOOLS" tools/ReleasePatch.java &&
+            java -cp "$TOOL_CLASSPATH" ReleasePatch diff "$PREVIOUS" "$APK" "$PATCH_CANDIDATE" &&
+            [[ $(wc -c < "$PATCH_CANDIDATE") -lt $(wc -c < "$OUT") ]]; then
+            PATCH="$PATCH_CANDIDATE"
+        else
+            rm -f "$PATCH_CANDIDATE"
+        fi
+    fi
+fi
+
+python3 - "$OUT" "$PACKAGE" "$VERSION" "$NEXT_CODE" "$NOTES" "$CURRENT_VERSION" "$PREVIOUS" "$PATCH" <<'PY'
 import hashlib
 import json
 import sys
 from pathlib import Path
-apk, package, version, code, notes = sys.argv[1:]
+apk, package, version, code, notes, previous_version, previous, patch = sys.argv[1:]
 data = Path(apk).read_bytes()
 manifest = {
     "packageName": package,
@@ -77,6 +107,12 @@ manifest = {
     "apkSha256": hashlib.sha256(data).hexdigest(),
     "notes": notes,
 }
+if patch:
+    manifest["patch"] = {
+        "fromVersion": previous_version,
+        "baseSha256": hashlib.sha256(Path(previous).read_bytes()).hexdigest(),
+        "size": Path(patch).stat().st_size,
+    }
 Path("updates/manifest.json").write_text(
     json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8",
 )
@@ -84,5 +120,10 @@ PY
 
 git add "$GRADLE_FILE" updates/manifest.json
 git add -f "$OUT"
-git commit --only "$GRADLE_FILE" updates/manifest.json "$OUT" -m "RUUNIT+ $VERSION"
+RELEASE_FILES=("$GRADLE_FILE" updates/manifest.json "$OUT")
+if [[ -n "$PATCH" ]]; then
+    git add "$PATCH"
+    RELEASE_FILES+=("$PATCH")
+fi
+git commit --only -m "RUUNIT+ $VERSION" -- "${RELEASE_FILES[@]}"
 git push origin HEAD:refs/heads/schedule-next

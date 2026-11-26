@@ -349,7 +349,7 @@ fun SettingsScreen(vm: ScheduleViewModel) {
                             }
                             is UpdateState.ReadyToInstall -> "Подтвердите установку"
                             is UpdateState.Failed -> s.message
-                            else -> "Проверяется раз в сутки"
+                            else -> "Проверяется при открытии приложения"
                         },
                         style = MaterialTheme.typography.bodyMedium,
                         color = if (updateState is UpdateState.Failed) palette.danger
