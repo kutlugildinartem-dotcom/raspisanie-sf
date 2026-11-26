@@ -64,8 +64,8 @@ object UpdateManager {
     private const val SESSION_NAME = "uust_update"
     const val ACTION_INSTALL_RESULT = "ru.uust.schedule.INSTALL_RESULT"
 
-    /** Не чаще раза в сутки дёргать GitHub тихой проверкой — трафик того не стоит. */
-    private const val SILENT_CHECK_INTERVAL_MS = 24 * 60 * 60 * 1000L
+    /** Ограничиваем автоматические проверки, но ручная проверка всегда доступна. */
+    private const val SILENT_CHECK_INTERVAL_MS = 60 * 60 * 1000L
 
     private val api = UpdateApi()
     private val client: OkHttpClient = ScheduleApi.defaultClient()
@@ -102,9 +102,10 @@ object UpdateManager {
             _state.value = UpdateState.Checking
         }
 
-        store.update { it.copy(lastUpdateCheckAt = System.currentTimeMillis()) }
-
         val result = runCatching { api.latestRelease() }
+        if (result.isSuccess) {
+            store.update { it.copy(lastUpdateCheckAt = System.currentTimeMillis()) }
+        }
         result.onFailure { error ->
             // При тихой проверке молчим: недоступный GitHub не повод пугать пользователя.
             _state.value = if (silent) UpdateState.Idle
@@ -116,7 +117,9 @@ object UpdateManager {
             return@withContext
         }
 
-        if (!VersionCompare.isNewer(release.versionName, BuildConfig.VERSION_NAME)) {
+        if (release.versionCode <= BuildConfig.VERSION_CODE ||
+            !VersionCompare.isNewer(release.versionName, BuildConfig.VERSION_NAME)
+        ) {
             _state.value = if (silent) UpdateState.Idle else UpdateState.UpToDate
             return@withContext
         }
@@ -202,86 +205,82 @@ object UpdateManager {
 
     private fun sha256(bytes: ByteArray): String {
         val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
-        return digest.joinToString("") { "%02x".format(it) }
+        return digest.hex()
     }
 
-    /** Уже проверенные по контрольной сумме байты — просто записать в сессию и закоммитить. */
+    private fun ByteArray.hex(): String = joinToString("") { "%02x".format(it) }
+
     private fun installReconstructed(context: Context, release: ReleaseInfo, bytes: ByteArray) {
-        runCatching {
-            val (_, session, sessionId) = openSession(context)
-            session.use {
-                it.openWrite(SESSION_NAME, 0, bytes.size.toLong()).use { out ->
-                    out.write(bytes)
-                    it.fsync(out)
-                }
-                commitSession(context, it, sessionId)
+        install(context, release) { session ->
+            session.openWrite(SESSION_NAME, 0, bytes.size.toLong()).use { out ->
+                out.write(bytes)
+                session.fsync(out)
             }
-            _state.value = UpdateState.ReadyToInstall(release)
-        }.onFailure { error ->
-            _state.value = UpdateState.Failed(error.message ?: "Не удалось установить обновление")
         }
     }
 
-    /** Прежний путь: качаем весь APK потоком прямо в сессию установки, без файла на диске. */
     private fun downloadFullAndInstall(context: Context, release: ReleaseInfo) {
         _state.value = UpdateState.Downloading(release, 0f)
-
-        runCatching {
-            val (_, session, sessionId) = openSession(context)
-            session.use {
-                val request = Request.Builder().url(release.apkUrl).build()
-                client.newCall(request).execute().use { response ->
-                    val body = response.body ?: throw IllegalStateException("Пустой ответ при скачивании")
-                    if (!response.isSuccessful) {
-                        throw IllegalStateException("Скачивание не удалось (${response.code})")
-                    }
-
-                    val total = body.contentLength().takeIf { it > 0 } ?: release.sizeBytes
-                    it.openWrite(SESSION_NAME, 0, total).use { out ->
-                        val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
-                        var written = 0L
-                        body.byteStream().use { input ->
-                            while (true) {
-                                val read = input.read(buffer)
-                                if (read < 0) break
-                                out.write(buffer, 0, read)
-                                written += read
-                                if (total > 0) {
-                                    _state.value = UpdateState.Downloading(
-                                        release, (written.toFloat() / total).coerceIn(0f, 1f),
-                                    )
-                                }
-                            }
-                        }
-                        it.fsync(out)
-                    }
+        install(context, release) { session ->
+            val request = Request.Builder().url(release.apkUrl).build()
+            client.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) {
+                    error("Скачивание не удалось (${response.code})")
                 }
-                commitSession(context, it, sessionId)
+                val body = response.body ?: error("Пустой ответ при скачивании")
+                val digest = MessageDigest.getInstance("SHA-256")
+                val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+                var written = 0L
+                session.openWrite(SESSION_NAME, 0, release.sizeBytes).use { out ->
+                    body.byteStream().use { input ->
+                        while (true) {
+                            val read = input.read(buffer)
+                            if (read < 0) break
+                            written += read
+                            check(written <= release.sizeBytes) { "Размер обновления не совпал" }
+                            out.write(buffer, 0, read)
+                            digest.update(buffer, 0, read)
+                            _state.value = UpdateState.Downloading(
+                                release, written.toFloat() / release.sizeBytes,
+                            )
+                        }
+                    }
+                    check(written == release.sizeBytes && digest.digest().hex() == release.apkSha256) {
+                        "Проверка файла обновления не прошла"
+                    }
+                    session.fsync(out)
+                }
             }
-            _state.value = UpdateState.ReadyToInstall(release)
-        }.onFailure { error ->
-            _state.value = UpdateState.Failed(error.message ?: "Не удалось установить обновление")
         }
     }
 
-    private data class Session(
-        val installer: PackageInstaller,
-        val session: PackageInstaller.Session,
-        val sessionId: Int,
-    )
-
-    private fun openSession(context: Context): Session {
+    private fun install(
+        context: Context,
+        release: ReleaseInfo,
+        write: (PackageInstaller.Session) -> Unit,
+    ) {
         val installer = context.packageManager.packageInstaller
-        val params = PackageInstaller.SessionParams(
-            PackageInstaller.SessionParams.MODE_FULL_INSTALL
-        ).apply {
-            setAppPackageName(context.packageName)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                setRequireUserAction(PackageInstaller.SessionParams.USER_ACTION_NOT_REQUIRED)
+        var sessionId: Int? = null
+        runCatching {
+            val params = PackageInstaller.SessionParams(
+                PackageInstaller.SessionParams.MODE_FULL_INSTALL
+            ).apply {
+                setAppPackageName(context.packageName)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    setRequireUserAction(PackageInstaller.SessionParams.USER_ACTION_NOT_REQUIRED)
+                }
             }
+            val id = installer.createSession(params)
+            sessionId = id
+            installer.openSession(id).use { session ->
+                write(session)
+                _state.value = UpdateState.ReadyToInstall(release)
+                commitSession(context, session, id)
+            }
+        }.onFailure { error ->
+            sessionId?.let { id -> runCatching { installer.abandonSession(id) } }
+            _state.value = UpdateState.Failed(error.message ?: "Не удалось установить обновление")
         }
-        val sessionId = installer.createSession(params)
-        return Session(installer, installer.openSession(sessionId), sessionId)
     }
 
     private fun commitSession(context: Context, session: PackageInstaller.Session, sessionId: Int) {
@@ -289,7 +288,7 @@ object UpdateManager {
         val callback = PendingIntent.getBroadcast(
             context,
             sessionId,
-            Intent(ACTION_INSTALL_RESULT).setPackage(context.packageName),
+            Intent(context, InstallResultReceiver::class.java).setAction(ACTION_INSTALL_RESULT),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE,
         )
         session.commit(callback.intentSender)

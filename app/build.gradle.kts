@@ -31,15 +31,17 @@ android {
     }
 
     defaultConfig {
-        applicationId = "ru.uust.schedule"
+        applicationId = "ru.uust.schedule.next"
         minSdk = 26
         targetSdk = 35
-        versionCode = 29
-        versionName = "1.27"
+        versionCode = 30
+        versionName = "1.28"
 
-        // Откуда приложение берёт обновления — меняется в одном месте.
-        buildConfigField("String", "GITHUB_OWNER", "\"kutlugildinartem-dotcom\"")
-        buildConfigField("String", "GITHUB_REPO", "\"raspisanie-sf\"")
+        buildConfigField(
+            "String",
+            "UPDATE_MANIFEST_URL",
+            "\"https://raw.githubusercontent.com/kutlugildinartem-dotcom/raspisanie-sf/schedule-next/updates/manifest.json\"",
+        )
     }
 
     buildTypes {

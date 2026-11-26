@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">RUUNIT</string>
-    <string name="day_widget_description">RUUNIT · день</string>
-    <string name="week_widget_description">RUUNIT · неделя</string>
+    <string name="app_name">RUUNIT+</string>
+    <string name="day_widget_description">RUUNIT+ · день</string>
+    <string name="week_widget_description">RUUNIT+ · неделя</string>
 </resources>

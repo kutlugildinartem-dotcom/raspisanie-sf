@@ -81,11 +81,7 @@
 
         <receiver
             android:name=".data.update.InstallResultReceiver"
-            android:exported="false">
-            <intent-filter>
-                <action android:name="ru.uust.schedule.INSTALL_RESULT" />
-            </intent-filter>
-        </receiver>
+            android:exported="false" />
 
         <receiver
             android:name=".work.BootReceiver"

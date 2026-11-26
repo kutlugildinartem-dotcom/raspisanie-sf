@@ -1,8 +1,8 @@
 package ru.uust.schedule.data.remote
 
-import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import ru.uust.schedule.BuildConfig
@@ -27,101 +27,76 @@ data class PatchInfo(
 /** Релиз, найденный на GitHub. */
 data class ReleaseInfo(
     val versionName: String,
+    val versionCode: Int,
     val notes: String,
     val apkUrl: String,
     val sizeBytes: Long,
+    val apkSha256: String,
     /** null, если патча нет — первый релиз с этой системой или сайт вернул неполные данные. */
     val patch: PatchInfo? = null,
 ) {
     val sizeMb: String get() = "%.1f МБ".format(sizeBytes / 1024.0 / 1024.0)
 }
 
-/**
- * Проверка обновлений через публичный GitHub Releases API.
- *
- * Репозиторий обязан быть публичным: приватный отдаёт ассеты только по токену,
- * а токен, зашитый в APK, достаётся из него за минуту.
- */
+/** Стабильный адрес манифеста RUUNIT+, отдельный от GitHub Releases старого приложения. */
 class UpdateApi(
     private val client: OkHttpClient = ScheduleApi.defaultClient(),
-    private val owner: String = BuildConfig.GITHUB_OWNER,
-    private val repo: String = BuildConfig.GITHUB_REPO,
-    private val apiBase: String = "https://api.github.com",
+    manifestUrl: String = BuildConfig.UPDATE_MANIFEST_URL,
+    private val packageName: String = BuildConfig.APPLICATION_ID,
 ) {
-
+    private val manifestUrl = manifestUrl.toHttpUrl()
     private val json = Json { ignoreUnknownKeys = true }
 
-    /** Последний опубликованный релиз, или null, если релизов ещё нет. */
     fun latestRelease(): ReleaseInfo? {
         val request = Request.Builder()
-            .url("$apiBase/repos/$owner/$repo/releases/latest")
-            .header("Accept", "application/vnd.github+json")
-            .header("X-GitHub-Api-Version", "2022-11-28")
+            .url(manifestUrl)
+            .header("Cache-Control", "no-cache")
             .build()
 
         val body = client.newCall(request).execute().use { response ->
-            // 404 — релизов ещё нет; это не ошибка, просто обновлять нечего.
             if (response.code == 404) return null
             if (!response.isSuccessful) throw ScheduleException("GitHub ответил ${response.code}")
             response.body?.string().orEmpty()
         }
 
-        val dto = json.decodeFromString(ReleaseDto.serializer(), body)
-        if (dto.draft || dto.prerelease) return null
-
-        val asset = dto.assets.firstOrNull { it.name.endsWith(".apk", ignoreCase = true) }
-            ?: return null
-
-        // Манифест — необязательный ассет: его отсутствие или битый формат не должны
-        // мешать обычному полному обновлению, поэтому любая ошибка здесь просто даёт null.
-        val manifestAsset = dto.assets.firstOrNull { it.name == MANIFEST_NAME }
-        val patch = manifestAsset?.let { runCatching { fetchPatchInfo(it.browserDownloadUrl) }.getOrNull() }
+        val dto = json.decodeFromString<ManifestDto>(body)
+        require(dto.packageName == packageName) { "Обновление предназначено для другого приложения" }
+        require(VERSION.matches(dto.version) && dto.versionCode > 0 && dto.apkSize > 0 &&
+            SHA256.matches(dto.apkSha256)
+        ) { "Некорректные данные обновления" }
 
         return ReleaseInfo(
-            versionName = dto.tagName.removePrefix("v").trim(),
-            notes = dto.body.orEmpty().trim(),
-            apkUrl = asset.browserDownloadUrl,
-            sizeBytes = asset.size,
-            patch = patch,
+            versionName = dto.version,
+            versionCode = dto.versionCode,
+            notes = dto.notes.trim(),
+            apkUrl = assetUrl("RaspisanieSF-Next-${dto.version}.apk"),
+            sizeBytes = dto.apkSize,
+            apkSha256 = dto.apkSha256,
+            patch = dto.patch?.takeIf { patch ->
+                VERSION.matches(patch.fromVersion) && patch.size > 0 &&
+                    SHA256.matches(patch.baseSha256)
+            }?.let { patch ->
+                PatchInfo(
+                    fromVersion = patch.fromVersion,
+                    baseSha256 = patch.baseSha256,
+                    url = assetUrl("RaspisanieSF-Next-${dto.version}-patch.bin"),
+                    sizeBytes = patch.size,
+                    resultSha256 = dto.apkSha256,
+                )
+            },
         )
     }
 
-    private fun fetchPatchInfo(manifestUrl: String): PatchInfo? {
-        val body = client.newCall(Request.Builder().url(manifestUrl).build()).execute().use { r ->
-            if (!r.isSuccessful) return null
-            r.body?.string().orEmpty()
-        }
-        val manifest = json.decodeFromString(ManifestDto.serializer(), body)
-        val p = manifest.patch ?: return null
-        return PatchInfo(
-            fromVersion = p.fromVersion,
-            baseSha256 = p.baseSha256,
-            url = p.url,
-            sizeBytes = p.size,
-            resultSha256 = p.resultSha256,
-        )
-    }
-
-    @Serializable
-    private data class ReleaseDto(
-        @SerialName("tag_name") val tagName: String,
-        val body: String? = null,
-        val draft: Boolean = false,
-        val prerelease: Boolean = false,
-        val assets: List<AssetDto> = emptyList(),
-    )
-
-    @Serializable
-    private data class AssetDto(
-        val name: String,
-        @SerialName("browser_download_url") val browserDownloadUrl: String,
-        val size: Long = 0,
-    )
+    private fun assetUrl(filename: String): String = checkNotNull(manifestUrl.resolve(filename)).toString()
 
     @Serializable
     private data class ManifestDto(
-        val version: String = "",
-        val apkSha256: String = "",
+        val packageName: String,
+        val version: String,
+        val versionCode: Int,
+        val apkSize: Long,
+        val apkSha256: String,
+        val notes: String = "",
         val patch: PatchDto? = null,
     )
 
@@ -129,13 +104,12 @@ class UpdateApi(
     private data class PatchDto(
         val fromVersion: String,
         val baseSha256: String,
-        val url: String,
         val size: Long,
-        val resultSha256: String,
     )
 
-    companion object {
-        const val MANIFEST_NAME = "update-manifest.json"
+    private companion object {
+        val VERSION = Regex("""\d+(\.\d+)+""")
+        val SHA256 = Regex("[a-f0-9]{64}")
     }
 }
 
