@@ -1,6 +1,7 @@
 package ru.uust.schedule.data.prefs
 
 import kotlinx.serialization.Serializable
+import ru.uust.schedule.domain.Group
 
 /**
  * Оформление приложения.
@@ -76,6 +77,7 @@ data class AppSettings(
     val homeworkReminderDays: List<Int> = listOf(1, 2, 3),
     /** Время пары диапазоном «10:10–11:40», а не только начало — и в приложении, и в виджетах. */
     val showTimeRange: Boolean = false,
+    val recentGroups: List<Group> = emptyList(),
 )
 
 /** Как выглядит главный экран. */

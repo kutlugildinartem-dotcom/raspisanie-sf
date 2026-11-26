@@ -1,9 +1,18 @@
 package ru.uust.schedule.data.repo
 
 import android.content.Context
+import androidx.room.withTransaction
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
@@ -17,12 +26,18 @@ import ru.uust.schedule.data.local.key
 import ru.uust.schedule.data.local.SubjectNoteEntity
 import ru.uust.schedule.data.prefs.SettingsStore
 import ru.uust.schedule.data.remote.ScheduleApi
+import ru.uust.schedule.data.remote.ScheduleException
 import ru.uust.schedule.domain.DaySchedule
 import ru.uust.schedule.domain.FACULTIES
 import ru.uust.schedule.domain.Group
 import ru.uust.schedule.domain.HomeworkItem
 import ru.uust.schedule.domain.Lesson
+import ru.uust.schedule.domain.ScheduleCategory
+import ru.uust.schedule.domain.ScheduleEntry
+import java.io.IOException
 import java.time.LocalDate
+import java.time.YearMonth
+import java.util.concurrent.ConcurrentHashMap
 import java.time.temporal.ChronoUnit
 
 class ScheduleRepository(
@@ -34,6 +49,8 @@ class ScheduleRepository(
     private val settings = SettingsStore.get(context)
     private val json = Json { ignoreUnknownKeys = true }
     private val lessonsSerializer = ListSerializer(Lesson.serializer())
+
+    private val syncLocks = ConcurrentHashMap<Int, Mutex>()
 
     // --- чтение ---
 
@@ -47,6 +64,7 @@ class ScheduleRepository(
         db.scheduleDao()
             .daysBetweenFlow(groupId, monday.toString(), monday.plusDays(6).toString())
             .map { list -> list.map { it.toDomain() } }
+            .distinctUntilChanged()
 
     suspend fun cachedWeek(groupId: Int, monday: LocalDate): List<DaySchedule> =
         withContext(Dispatchers.IO) {
@@ -133,69 +151,78 @@ class ScheduleRepository(
 
     // --- синхронизация ---
 
-    /**
-     * Тянет недели со смещениями [offsets] и кладёт в кеш.
-     * Возвращает число сохранённых дней; при сетевой ошибке бросает исключение,
-     * но уже сохранённые недели остаются в базе.
-     */
-    suspend fun syncWeeks(groupId: Int, offsets: List<Int> = listOf(0, 1)): SyncResult =
+    suspend fun syncWeeks(
+        groupId: Int,
+        offsets: List<Int> = listOf(0, 1),
+        entry: ScheduleEntry? = null,
+    ): SyncResult =
         withContext(Dispatchers.IO) {
+            if (groupId == 0) return@withContext SyncResult(0, emptyList(), emptySet())
             var saved = 0
-            val changed = mutableListOf<LocalDate>()
+            val changed = mutableSetOf<LocalDate>()
             val weekPublished = mutableSetOf<Int>()
-            val now = System.currentTimeMillis()
+            var failure: IOException? = null
+            var scheduleFailure: ScheduleException? = null
+            val lock = syncLocks.getOrPut(groupId) { Mutex() }
 
-            for (offset in offsets) {
-                val week = api.getWeek(groupId, offset)
-                if (week.days.isEmpty()) continue
+            for (offset in offsets.distinct()) {
+                try {
+                    lock.withLock {
+                        val week = api.getWeek(entry?.id ?: groupId, offset, entry?.type ?: 2)
+                        if (week.days.isEmpty()) {
+                            throw ScheduleException("Сайт не вернул расписание")
+                        }
 
-                // Снимок «было» снимается ДО перезаписи — иначе сравнивать не с чем.
-                val before = db.scheduleDao()
-                    .daysBetween(groupId, week.days.first().isoDate, week.days.last().isoDate)
-                    .associateBy { it.isoDate }
-
-                val rows = week.days.map { day ->
-                    DayEntity(
-                        groupId = groupId,
-                        isoDate = day.isoDate,
-                        dayName = day.dayName,
-                        lessonsJson = json.encodeToString(lessonsSerializer, day.lessons),
-                        fetchedAt = now,
-                    )
-                }
-                db.scheduleDao().upsertDays(rows)
-                saved += rows.size
-
-                // «Было пусто, стало не пусто» — это первая публикация недели, не «изменение».
-                // «Было и раньше, но по-другому» — это правка уже опубликованного расписания.
-                week.days.forEach { day ->
-                    val prev = before[day.isoDate] ?: return@forEach
-                    val newJson = json.encodeToString(lessonsSerializer, day.lessons)
-                    if (prev.lessonsJson != newJson) changed += LocalDate.parse(day.isoDate)
-                }
-
-                if (before.isNotEmpty()) {
-                    val oldTotal = before.values.sumOf { it.toDomain().realLessons.size }
-                    val newTotal = week.days.sumOf { d -> d.lessons.count { it.subject.isNotBlank() } }
-                    if (oldTotal == 0 && newTotal > 0) weekPublished += offset
+                        val rows = week.days.map { day ->
+                            DayEntity(
+                                groupId = groupId,
+                                isoDate = day.isoDate,
+                                dayName = day.dayName,
+                                lessonsJson = json.encodeToString(lessonsSerializer, day.lessons),
+                                fetchedAt = System.currentTimeMillis(),
+                            )
+                        }
+                        db.withTransaction {
+                            val before = db.scheduleDao().daysBetween(
+                                groupId, rows.minOf { it.isoDate }, rows.maxOf { it.isoDate },
+                            ).associate { it.isoDate to it.toDomain().realLessons }
+                            val firstPublication = before.isNotEmpty() &&
+                                before.values.all { it.isEmpty() } &&
+                                week.days.any { it.realLessons.isNotEmpty() }
+                            db.scheduleDao().upsertDays(rows)
+                            if (firstPublication && offset == 1) weekPublished += offset
+                            else week.days.forEach { day ->
+                                val previous = before[day.isoDate]
+                                if (previous != null && previous != day.realLessons) {
+                                    changed += LocalDate.parse(day.isoDate)
+                                }
+                            }
+                        }
+                        saved += rows.size
+                    }
+                } catch (error: IOException) {
+                    failure = error
+                    // Если соединения нет, следующие недели его не восстановят.
+                    break
+                } catch (error: ScheduleException) {
+                    scheduleFailure = error
                 }
             }
 
+            val result = SyncResult(saved, changed.sorted(), weekPublished)
+            if (entry == null) reportChanges(groupId, result)
             db.scheduleDao().pruneOlderThan(LocalDate.now().minusDays(30).toString())
-            SyncResult(saved, changed, weekPublished).also { reportChanges(it) }
+            failure?.let { throw it }
+            if (saved == 0) scheduleFailure?.let { throw it }
+            result
         }
 
-    /**
-     * Уведомления об изменениях — здесь, а не в фоновой задаче: расписание
-     * обновляет и само приложение при каждом открытии, и раньше найденные
-     * при этом изменения молча уходили в кеш. Фоновая задача потом видела
-     * свежий кеш, не ходила на сайт, и уведомление не приходило никогда.
-     */
-    private suspend fun reportChanges(result: SyncResult) {
+    private suspend fun reportChanges(groupId: Int, result: SyncResult) {
+        if (result.changedDates.isEmpty() && result.weekPublishedOffsets.isEmpty()) return
         val s = settings.current()
+        if (groupId != s.groupId) return
         val today = LocalDate.now()
-        // Правки уже прошедших дней никому не интересны.
-        val upcoming = result.changedDates.filter { it >= today }.sorted()
+        val upcoming = result.changedDates.filter { it >= today }
         if (s.notifyScheduleChanges && upcoming.isNotEmpty()) {
             ru.uust.schedule.work.LessonNotifier.showScheduleChanged(appContext, upcoming)
         }
@@ -204,56 +231,33 @@ class ScheduleRepository(
         }
     }
 
-    /** Догружает неделю, если её нет в кеше — режимы «лента» и «две колонки» листают далеко. */
-    suspend fun ensureWeekLoaded(groupId: Int, monday: LocalDate) = withContext(Dispatchers.IO) {
-        if (groupId == 0) return@withContext
-        val cached = db.scheduleDao()
-            .daysBetween(groupId, monday.toString(), monday.plusDays(5).toString())
-        if (cached.isNotEmpty()) return@withContext
-        val offset = ChronoUnit.WEEKS.between(mondayOf(LocalDate.now()), monday).toInt()
-        runCatching { syncWeeks(groupId, listOf(offset)) }
-        Unit
+    /** Догружает неделю, если её нет в кеше. */
+    suspend fun ensureWeekLoaded(groupId: Int, monday: LocalDate, entry: ScheduleEntry?) {
+        if (groupId == 0 || cachedWeek(groupId, monday).isNotEmpty()) return
+        syncWeeks(groupId, listOf(weekOffset(monday)), entry)
     }
 
-    /**
-     * Догружает недели, которых не хватает для показа месяца [anyDayOfMonth].
-     * Уже закешированные недели не перезапрашиваются: календарь открывают часто,
-     * а расписание на прошлый месяц не меняется.
-     */
-    suspend fun ensureMonthLoaded(groupId: Int, anyDayOfMonth: LocalDate) =
-        withContext(Dispatchers.IO) {
-            if (groupId == 0) return@withContext
-            val first = anyDayOfMonth.withDayOfMonth(1)
-            val last = first.plusMonths(1).minusDays(1)
-            val thisMonday = mondayOf(LocalDate.now())
+    /** Догружает недели для тепловой карты календаря. */
+    suspend fun ensureMonthLoaded(groupId: Int, anyDayOfMonth: LocalDate, entry: ScheduleEntry?) {
+        if (groupId == 0) return
+        val month = YearMonth.from(anyDayOfMonth)
+        val missing = generateSequence(mondayOf(month.atDay(1))) { it.plusWeeks(1) }
+            .takeWhile { it <= month.atEndOfMonth() }
+            .toList()
+            .filter { cachedWeek(groupId, it).isEmpty() }
+            .map(::weekOffset)
+        if (missing.isNotEmpty()) syncWeeks(groupId, missing, entry)
+    }
 
-            var monday = mondayOf(first)
-            val missing = mutableListOf<Int>()
-            while (!monday.isAfter(last)) {
-                val cached = db.scheduleDao()
-                    .daysBetween(groupId, monday.toString(), monday.plusDays(5).toString())
-                if (cached.isEmpty()) {
-                    missing += ChronoUnit.WEEKS.between(thisMonday, monday).toInt()
-                }
-                monday = monday.plusWeeks(1)
-            }
-            if (missing.isNotEmpty()) {
-                runCatching { syncWeeks(groupId, missing) }
-            }
+    suspend fun directory(category: ScheduleCategory): List<ScheduleEntry> = withContext(Dispatchers.IO) {
+        val sections = api.getDirectorySections(category)
+        val requests = Semaphore(4)
+        coroutineScope {
+            sections.map { (id, label) ->
+                async { requests.withPermit { api.getDirectoryEntries(category, id, label) } }
+            }.awaitAll().flatten().distinctBy { it.cacheId }.sortedBy { it.name.lowercase() }
         }
-
-    /** Нужно ли обновлять: кеш старше [maxAgeMinutes] или пуст. */
-    suspend fun isStale(groupId: Int, maxAgeMinutes: Long = 180): Boolean =
-        withContext(Dispatchers.IO) {
-            val monday = mondayOf(LocalDate.now())
-            val oldest = db.scheduleDao()
-                .oldestFetchedAt(groupId, monday.toString(), monday.plusDays(13).toString())
-                ?: return@withContext true
-            ChronoUnit.MINUTES.between(
-                java.time.Instant.ofEpochMilli(oldest),
-                java.time.Instant.now(),
-            ) >= maxAgeMinutes
-        }
+    }
 
     // --- справочник групп ---
 
@@ -267,18 +271,8 @@ class ScheduleRepository(
         }
     }
 
-    suspend fun groupsOfFaculty(facultyId: Int): List<Group> = withContext(Dispatchers.IO) {
-        db.groupDao().byFaculty(facultyId).map { Group(it.id, it.name, it.facultyId, it.facultyName) }
-    }
-
-    suspend fun searchGroups(query: String): List<Group> = withContext(Dispatchers.IO) {
-        val q = query.trim()
-        if (q.isEmpty()) return@withContext emptyList()
-        db.groupDao().search(q).map { Group(it.id, it.name, it.facultyId, it.facultyName) }
-    }
-
-    suspend fun groupName(groupId: Int): String? = withContext(Dispatchers.IO) {
-        db.groupDao().byId(groupId)?.name
+    suspend fun allGroups(): List<Group> = withContext(Dispatchers.IO) {
+        db.groupDao().all().map { Group(it.id, it.name, it.facultyId, it.facultyName) }
     }
 
     /** Учебные дни диапазона — для ленты, сетки и таймлайна. */
@@ -497,6 +491,9 @@ class ScheduleRepository(
     companion object {
         fun mondayOf(date: LocalDate): LocalDate =
             date.minusDays((date.dayOfWeek.value - 1).toLong())
+
+        fun weekOffset(date: LocalDate): Int =
+            ChronoUnit.WEEKS.between(mondayOf(LocalDate.now()), mondayOf(date)).toInt()
 
         @Volatile private var instance: ScheduleRepository? = null
 

@@ -8,18 +8,12 @@ import androidx.work.NetworkType
 import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
+import kotlinx.coroutines.CancellationException
 import ru.uust.schedule.data.prefs.SettingsStore
 import ru.uust.schedule.data.repo.ScheduleRepository
 import ru.uust.schedule.widget.WidgetUpdater
 import java.util.concurrent.TimeUnit
 
-/**
- * Периодическая задача обслуживания виджетов.
- *
- * Она делает две разные вещи с разной частотой: перерисовывает виджеты каждый
- * запуск (дёшево, без сети — от этого зависит переключение «сегодня/завтра»
- * и подсветка идущей пары) и ходит в сеть только когда кеш протух.
- */
 class SyncWorker(context: Context, params: WorkerParameters) : CoroutineWorker(context, params) {
 
     override suspend fun doWork(): Result {
@@ -29,14 +23,13 @@ class SyncWorker(context: Context, params: WorkerParameters) : CoroutineWorker(c
 
         if (settings.groupId == 0) return Result.success()
 
-        if (repo.isStale(settings.groupId, maxAgeMinutes = CACHE_TTL_MINUTES)) {
-            val sync = runCatching { repo.syncWeeks(settings.groupId, listOf(0, 1)) }
-            if (sync.isFailure) {
-                // Сеть недоступна — виджеты всё равно перерисуем на кеше, а WorkManager повторит.
-                WidgetUpdater.updateAllNow(applicationContext)
-                return Result.retry()
-            }
-            // Уведомления об изменениях отправляет сам ScheduleRepository.syncWeeks.
+        try {
+            repo.syncWeeks(settings.groupId)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            WidgetUpdater.updateAllNow(applicationContext)
+            return Result.retry()
         }
 
         WidgetUpdater.updateAllNow(applicationContext)
@@ -50,9 +43,6 @@ class SyncWorker(context: Context, params: WorkerParameters) : CoroutineWorker(c
         return Result.success()
     }
 
-    companion object {
-        const val CACHE_TTL_MINUTES = 60L
-    }
 }
 
 object SyncScheduler {
@@ -61,7 +51,7 @@ object SyncScheduler {
 
     /** Запускается при старте приложения, выборе группы и добавлении виджета. */
     fun schedule(context: Context) {
-        val request = PeriodicWorkRequestBuilder<SyncWorker>(30, TimeUnit.MINUTES)
+        val request = PeriodicWorkRequestBuilder<SyncWorker>(15, TimeUnit.MINUTES)
             .setConstraints(
                 Constraints.Builder()
                     .setRequiredNetworkType(NetworkType.CONNECTED)
@@ -71,7 +61,7 @@ object SyncScheduler {
 
         WorkManager.getInstance(context).enqueueUniquePeriodicWork(
             WORK_NAME,
-            ExistingPeriodicWorkPolicy.KEEP,
+            ExistingPeriodicWorkPolicy.UPDATE,
             request,
         )
     }

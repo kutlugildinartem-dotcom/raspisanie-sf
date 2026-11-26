@@ -180,6 +180,15 @@ fun LessonCard(
                     }
                 }
 
+                if (lesson.groups.isNotBlank()) {
+                    Spacer(Modifier.height(3.dp))
+                    Text(
+                        text = lesson.groups,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = palette.textMuted.copy(alpha = fade),
+                    )
+                }
+
                 if (!note.isNullOrBlank() && !compact) {
                     Spacer(Modifier.height(8.dp))
                     Box(

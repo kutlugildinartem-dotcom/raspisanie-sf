@@ -14,6 +14,7 @@ data class Lesson(
     /** Минуты от полуночи. -1 если время не удалось разобрать. */
     val startMin: Int = -1,
     val endMin: Int = -1,
+    val groups: String = "",
 ) {
     val timeRange: String
         get() = if (startMin < 0) "" else "${fmt(startMin)} - ${fmt(endMin)}"
@@ -65,6 +66,23 @@ data class Group(
 )
 
 data class Faculty(val id: Int, val name: String)
+
+enum class ScheduleCategory(val title: String) {
+    Teachers("Преподаватели"),
+    Rooms("Кабинеты"),
+}
+
+data class ScheduleEntry(
+    val id: Int,
+    val name: String,
+    val type: Int,
+    val category: ScheduleCategory,
+    val section: String,
+) {
+    // The existing Room schedule cache uses positive site IDs for groups.
+    // Give the two other directories distinct keys without changing those rows.
+    val cacheId: Int get() = -2 * id - category.ordinal
+}
 
 val FACULTIES = listOf(
     Faculty(7, "Математика и ИТ"),

@@ -37,6 +37,15 @@ class FullWeekTest {
     }
 
     @Test
+    fun selectedSundayIsShownEvenWithoutLessons() {
+        val sunday = monday.plusDays(6)
+        val week = fullWeek(listOf(day(monday, 1)), monday, includeDay = sunday)
+
+        assertEquals(sunday.toString(), week.last().isoDate)
+        assertTrue(week.last().realLessons.isEmpty())
+    }
+
+    @Test
     fun notLoadedWeekStaysEmpty() {
         assertTrue(fullWeek(emptyList(), monday).isEmpty())
     }

@@ -27,7 +27,6 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -45,6 +44,8 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
+import kotlinx.coroutines.flow.first
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -66,6 +67,7 @@ import ru.uust.schedule.ui.components.LessonSheet
 import ru.uust.schedule.ui.components.UpdateBanner
 import ru.uust.schedule.ui.components.quietClickable
 import ru.uust.schedule.ui.theme.LocalPalette
+import ru.uust.schedule.data.repo.ScheduleRepository
 import java.time.LocalDate
 import java.time.LocalTime
 import kotlin.math.abs
@@ -83,6 +85,7 @@ fun ScheduleScreen(vm: ScheduleViewModel) {
     val palette = LocalPalette.current
     val ui by vm.ui.collectAsStateWithLifecycle()
     val settings by vm.settings.collectAsStateWithLifecycle()
+    val external by vm.externalSchedule.collectAsStateWithLifecycle()
     val date by vm.selectedDate.collectAsStateWithLifecycle()
     val updateState by vm.updateState.collectAsStateWithLifecycle()
     val context = LocalContext.current
@@ -93,7 +96,7 @@ fun ScheduleScreen(vm: ScheduleViewModel) {
         mutableStateOf<List<ru.uust.schedule.domain.HomeworkItem>>(emptyList())
     }
     LaunchedEffect(settings.groupId, ui.rangeRecords) {
-        vm.loadHomework { items -> dueHomework = items.filterNot { it.done } }
+        if (settings.groupId != 0) vm.loadHomework { items -> dueHomework = items.filterNot { it.done } }
     }
 
     val today = LocalDate.now()
@@ -209,16 +212,15 @@ fun ScheduleScreen(vm: ScheduleViewModel) {
             }
     ) {
         Header(
-            date = date,
             today = today,
-            groupName = settings.groupName,
+            scheduleName = external?.name ?: settings.groupName,
+            onPickSchedule = vm::changeGroup,
             syncing = ui.loading,
             calendarOpen = ui.calendarOpen,
             onToggleCalendar = vm::toggleCalendar,
         )
 
-        // Календарь выезжает сверху, пружиной — как системные панели на iPhone.
-        // Выбор даты его не закрывает: по календарю обычно смотрят несколько дней подряд.
+        // Календарь сворачивается после выбора, освобождая место для выбранного дня.
         AnimatedVisibility(
             visible = ui.calendarOpen,
             enter = expandVertically(animationSpec = spring(dampingRatio = 0.78f, stiffness = 320f)) +
@@ -246,7 +248,7 @@ fun ScheduleScreen(vm: ScheduleViewModel) {
                     selected = date,
                     today = today,
                     counts = ui.lessonCounts,
-                    onPick = vm::selectDate,
+                    onPick = vm::pickCalendarDate,
                     onMonthChange = vm::showMonth,
                 )
             }
@@ -257,7 +259,7 @@ fun ScheduleScreen(vm: ScheduleViewModel) {
                 // Недельные режимы листаются неделями, а не днями: полоса дат
                 // в них показывала бы выбор, которого нет.
                 ScheduleLayout.Feed, ScheduleLayout.Grid -> WeekSwitcher(
-                    monday = ui.weekMonday,
+                    monday = ScheduleRepository.mondayOf(date),
                     today = today,
                     onShift = vm::shiftWeek,
                 )
@@ -294,7 +296,7 @@ fun ScheduleScreen(vm: ScheduleViewModel) {
                     .clip(RoundedCornerShape(14.dp))
                     .background(palette.danger.copy(alpha = 0.12f))
                     .padding(horizontal = 14.dp, vertical = 10.dp)
-                    .quietClickable { vm.refresh(force = true) }
+                    .quietClickable { vm.refresh() }
             ) {
                 Text(
                     "$message · нажмите, чтобы повторить",
@@ -309,25 +311,18 @@ fun ScheduleScreen(vm: ScheduleViewModel) {
         val layoutData = LayoutData(
             notes = ui.notes,
             records = ui.rangeRecords,
-            dueHomework = dueHomework,
+            dueHomework = if (external == null) dueHomework else emptyList(),
             today = today,
             nowMinutes = nowMinutes,
             timeRange = settings.showTimeRange,
-            onLessonClick = { d, lesson -> sheetTarget = d to lesson },
+            onLessonClick = if (external == null) ({ d, lesson -> sheetTarget = d to lesson }) else null,
         )
 
-        // Недельные режимы рисуют сразу много дней, анимация смены даты им не нужна.
+        val monday = ScheduleRepository.mondayOf(date)
+        val days = if (ui.weekMonday == monday) ui.weekDays else emptyList()
         when (settings.layout) {
-            ScheduleLayout.Feed -> {
-                FeedLayout(days = ui.weekDays, data = layoutData, weekMonday = ui.weekMonday)
-                return@Column
-            }
-
-            ScheduleLayout.Grid -> {
-                GridLayout(days = ui.weekDays, data = layoutData, weekMonday = ui.weekMonday)
-                return@Column
-            }
-
+            ScheduleLayout.Feed -> FeedLayout(days, layoutData, monday, date, ui.dateScrollRequest)
+            ScheduleLayout.Grid -> GridLayout(days, layoutData, monday, date, ui.dateScrollRequest)
             else -> AnimatedContent(
                 targetState = date,
                 transitionSpec = {
@@ -378,15 +373,11 @@ fun ScheduleScreen(vm: ScheduleViewModel) {
         )
     }
 }
-/**
- * Заголовок: крупно — какой это день относительно сегодня, мелко — дата и группа.
- * Индикатор синхронизации появляется, только когда она реально идёт.
- */
 @Composable
 private fun Header(
-    date: LocalDate,
     today: LocalDate,
-    groupName: String,
+    scheduleName: String,
+    onPickSchedule: () -> Unit,
     syncing: Boolean,
     calendarOpen: Boolean,
     onToggleCalendar: () -> Unit,
@@ -410,31 +401,17 @@ private fun Header(
             },
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Column(Modifier.weight(1f)) {
-            // День недели — крупная подпись акцентом: по ней ориентируются
-            // в первую очередь, а раньше она терялась в мелком тексте.
+        Column(Modifier.weight(1f).quietClickable(onPickSchedule)) {
             Text(
-                text = DayLogic.fullDay(date).uppercase(),
-                style = MaterialTheme.typography.labelLarge,
-                color = palette.accent,
-                fontWeight = FontWeight.Bold,
-            )
-            Spacer(Modifier.height(3.dp))
-            Text(
-                text = DayLogic.title(date, today),
+                text = scheduleName,
                 style = MaterialTheme.typography.displayMedium,
                 color = palette.textPrimary,
             )
             Spacer(Modifier.height(4.dp))
             Text(
-                text = DayLogic.formatDate(date),
+                text = "${DayLogic.formatDate(today)} · ${DayLogic.shortDay(today)}",
                 style = MaterialTheme.typography.titleMedium,
                 color = palette.textSecondary,
-            )
-            Text(
-                text = groupName,
-                style = MaterialTheme.typography.bodyMedium,
-                color = palette.textMuted,
             )
         }
 
@@ -483,26 +460,22 @@ private fun DateStrip(
     val palette = LocalPalette.current
     val listState = rememberLazyListState()
 
-    // Лента строится вокруг сегодняшнего дня, воскресенья пропускаются.
-    val days = remember(today) {
-        buildList {
-            for (i in -WEEKS_BACK * 6..WEEKS_FORWARD * 6) {
-                add(DayLogic.shift(today, i))
-            }
-        }.distinct()
+    val defaultDates = remember(today) {
+        (-WEEKS_BACK * 6..WEEKS_FORWARD * 6).map { DayLogic.shift(today, it) }.distinct()
+    }
+    val days = remember(defaultDates, date) {
+        val base = if (date in defaultDates.first()..defaultDates.last()) defaultDates
+            else (-WEEKS_BACK * 6..WEEKS_FORWARD * 6).map { DayLogic.shift(date, it) }
+        if (date in base) base else (base + date).sorted()
     }
     val selectedIndex = days.indexOf(date)
     val density = androidx.compose.ui.platform.LocalDensity.current
 
-    LaunchedEffect(date) {
-        if (selectedIndex < 0) return@LaunchedEffect
-        // Центрируем выбранный день в видимой области, а не прижимаем к краю —
-        // тогда видно и что было, и что будет, в равной мере.
+    LaunchedEffect(date, selectedIndex) {
         val itemWidthPx = with(density) { (DATE_ITEM_WIDTH + DATE_ITEM_GAP).toPx() }
-        val viewport = listState.layoutInfo.viewportSize.width.takeIf { it > 0 }
-            ?: return@LaunchedEffect
+        val viewport = snapshotFlow { listState.layoutInfo.viewportSize.width }.first { it > 0 }
         val centerOffset = (viewport / 2 - itemWidthPx / 2).toInt().coerceAtLeast(0)
-        listState.animateScrollToItem(selectedIndex, -centerOffset)
+        listState.scrollToItem(selectedIndex, -centerOffset)
     }
 
     LazyRow(

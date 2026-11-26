@@ -22,6 +22,11 @@ if [[ -z "$VERSION" ]]; then
     exit 1
 fi
 
+if [[ ! -f keystore.properties ]]; then
+    echo "Нужен keystore.properties с ключом подписи предыдущей версии." >&2
+    exit 1
+fi
+
 GRADLE_FILE="app/build.gradle.kts"
 CURRENT_CODE=$(grep -oE 'versionCode = [0-9]+' "$GRADLE_FILE" | grep -oE '[0-9]+')
 NEXT_CODE=$((CURRENT_CODE + 1))
@@ -31,10 +36,10 @@ sed -i "s|versionCode = $CURRENT_CODE|versionCode = $NEXT_CODE|" "$GRADLE_FILE"
 sed -i "s|versionName = \"[^\"]*\"|versionName = \"$VERSION\"|" "$GRADLE_FILE"
 
 echo "==> Тесты"
-./gradlew :app:testDebugUnitTest --quiet
+bash ./gradlew :app:testDebugUnitTest --quiet
 
 echo "==> Сборка подписанного APK"
-./gradlew :app:assembleRelease --quiet
+bash ./gradlew :app:assembleRelease --quiet
 
 APK="app/build/outputs/apk/release/app-release.apk"
 OUT="RaspisanieSF-$VERSION.apk"
@@ -64,12 +69,17 @@ if [[ -n "$PREV_TAG" ]]; then
         if [[ -n "$JBSDIFF_JAR" && -n "$COMPRESS_JAR" && -n "$COMMONS_IO_JAR" ]]; then
             TOOL_DIR=".release-tools"
             mkdir -p "$TOOL_DIR"
-            CP="$(cygpath -w "$JBSDIFF_JAR");$(cygpath -w "$COMPRESS_JAR");$(cygpath -w "$COMMONS_IO_JAR")"
-            TOOL_DIR_W="$(cygpath -w "$TOOL_DIR")"
+            if command -v cygpath >/dev/null 2>&1; then
+                CP="$(cygpath -w "$JBSDIFF_JAR");$(cygpath -w "$COMPRESS_JAR");$(cygpath -w "$COMMONS_IO_JAR")"
+                TOOL_CP="$(cygpath -w "$TOOL_DIR");$CP"
+            else
+                CP="$JBSDIFF_JAR:$COMPRESS_JAR:$COMMONS_IO_JAR"
+                TOOL_CP="$TOOL_DIR:$CP"
+            fi
 
             if javac -cp "$CP" -d "$TOOL_DIR" tools/ReleasePatch.java 2>/dev/null; then
                 PATCH_FILE="RaspisanieSF-$VERSION-patch.bin"
-                if java -cp "$TOOL_DIR_W;$CP" ReleasePatch diff "$PREV_APK" "$APK" "$PATCH_FILE" 2>/dev/null; then
+                if java -cp "$TOOL_CP" ReleasePatch diff "$PREV_APK" "$APK" "$PATCH_FILE" 2>/dev/null; then
                     BASE_SHA=$(sha256sum "$PREV_APK" | cut -d' ' -f1)
                     RESULT_SHA=$(sha256sum "$APK" | cut -d' ' -f1)
                     PATCH_SIZE=$(stat -c%s "$PATCH_FILE" 2>/dev/null || stat -f%z "$PATCH_FILE")
@@ -115,7 +125,7 @@ echo "==> Коммит и тег"
 git add "$GRADLE_FILE"
 git commit -m "Версия $VERSION${NOTES:+: $NOTES}"
 git tag "v$VERSION"
-git push origin HEAD --tags
+git push origin HEAD "refs/tags/v$VERSION"
 
 echo "==> Публикация релиза"
 ASSETS=("$OUT")

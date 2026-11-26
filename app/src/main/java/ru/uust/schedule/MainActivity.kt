@@ -27,6 +27,12 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import ru.uust.schedule.ui.ScheduleViewModel
 import ru.uust.schedule.ui.components.AppBackground
 import ru.uust.schedule.ui.screens.NavBar
@@ -64,17 +70,28 @@ class MainActivity : ComponentActivity() {
         }
 
         handleHomeworkIntent(intent)
+        lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.RESUMED) {
+                while (isActive) {
+                    vm.refresh(silent = true)
+                    delay(45_000L)
+                }
+            }
+        }
 
         setContent {
             val settings by vm.settings.collectAsStateWithLifecycle()
+            val pickerOpen by vm.pickerOpen.collectAsStateWithLifecycle()
+            val external by vm.externalSchedule.collectAsStateWithLifecycle()
 
             UustTheme(theme = settings.theme) {
                 Box(Modifier.fillMaxSize()) {
                     AppBackground {
-                        if (!settings.onboarded || settings.groupId == 0) {
-                            OnboardingScreen(vm)
-                        } else {
-                            MainShell(vm)
+                        when {
+                            pickerOpen -> OnboardingScreen(vm)
+                            settings.groupId != 0 -> MainShell(vm)
+                            external != null -> ScheduleScreen(vm)
+                            else -> OnboardingScreen(vm)
                         }
                     }
                 }
@@ -107,10 +124,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
-        vm.refresh(silent = true)
         vm.checkForUpdates(silent = true)
-        // Отдельный рубеж защиты помимо фоновой синхронизации раз в 30 минут:
-        // открыл приложение — виджеты сразу перерисовались на актуальном коде.
         ru.uust.schedule.widget.WidgetUpdater.updateAll(this)
     }
 }

@@ -39,41 +39,69 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
+import androidx.activity.compose.BackHandler
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.CancellationException
 import ru.uust.schedule.domain.FACULTIES
 import ru.uust.schedule.domain.Group
+import ru.uust.schedule.domain.ScheduleCategory
+import ru.uust.schedule.domain.ScheduleEntry
 import ru.uust.schedule.ui.ScheduleViewModel
 import ru.uust.schedule.ui.components.Card
 import ru.uust.schedule.ui.theme.LocalPalette
 
-/**
- * Первый экран: выбор группы.
- *
- * Поиск идёт по кешированному справочнику всех факультетов — так группу можно
- * найти, не зная, к какому факультету она относится.
- */
+private const val RECENT_GROUPS = 0
+
 @Composable
 fun OnboardingScreen(vm: ScheduleViewModel) {
     val palette = LocalPalette.current
-    val ui by vm.ui.collectAsStateWithLifecycle()
+    val settings by vm.settings.collectAsStateWithLifecycle()
+    val external by vm.externalSchedule.collectAsStateWithLifecycle()
+    BackHandler(enabled = settings.groupId != 0 || external != null, onBack = vm::dismissPicker)
 
+    val currentGroup = settings.groupId.takeIf { it != 0 }?.let {
+        Group(it, settings.groupName, RECENT_GROUPS, "")
+    }
+    val recent = settings.recentGroups.ifEmpty { listOfNotNull(currentGroup) }
     var query by remember { mutableStateOf("") }
-    var facultyId by remember { mutableStateOf(FACULTIES.first().id) }
-    var groups by remember { mutableStateOf<List<Group>>(emptyList()) }
-    var results by remember { mutableStateOf<List<Group>>(emptyList()) }
+    var facultyId by remember { mutableStateOf(
+        if (recent.isEmpty()) FACULTIES.first().id else RECENT_GROUPS,
+    ) }
+    var category by remember { mutableStateOf<ScheduleCategory?>(null) }
+    var groups by remember { mutableStateOf(emptyList<Group>()) }
+    var directory by remember { mutableStateOf(emptyList<ScheduleEntry>()) }
+    var loading by remember { mutableStateOf(true) }
+    var error by remember { mutableStateOf(false) }
+    var request by remember { mutableStateOf(0) }
 
-    LaunchedEffect(Unit) { vm.loadGroupCatalog() }
-
-    LaunchedEffect(facultyId, ui.loadingGroups) {
-        if (!ui.loadingGroups) vm.groupsOfFaculty(facultyId) { groups = it }
+    val selectedCategory = category
+    LaunchedEffect(selectedCategory, request) {
+        loading = true
+        error = false
+        directory = emptyList()
+        try {
+            if (selectedCategory == null) groups = vm.groups()
+            else directory = vm.directory(selectedCategory)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            error = true
+        } finally {
+            loading = false
+        }
     }
 
-    LaunchedEffect(query) {
-        if (query.isBlank()) results = emptyList()
-        else vm.searchGroups(query) { results = it }
+    val search = query.trim()
+    val visibleGroups = when {
+        selectedCategory != null -> emptyList()
+        search.isNotEmpty() -> groups.filter { it.name.contains(search, ignoreCase = true) }
+        facultyId == RECENT_GROUPS -> recent
+        else -> groups.filter { it.facultyId == facultyId }
     }
-
-    val shown = if (query.isBlank()) groups else results
+    val visibleEntries = directory.filter {
+        it.category == selectedCategory && it.name.contains(search, ignoreCase = true)
+    }
+    val showLoading = loading && !(category == null && facultyId == RECENT_GROUPS && search.isEmpty())
 
     Column(
         Modifier
@@ -94,7 +122,7 @@ fun OnboardingScreen(vm: ScheduleViewModel) {
             Spacer(Modifier.width(14.dp))
             Column {
                 Text(
-                    "Какая у вас группа?",
+                    if (settings.groupId == 0) "Какая у вас группа?" else "Выбор расписания",
                     style = MaterialTheme.typography.displaySmall,
                     color = palette.textPrimary,
                 )
@@ -112,7 +140,14 @@ fun OnboardingScreen(vm: ScheduleViewModel) {
             value = query,
             onValueChange = { query = it },
             modifier = Modifier.fillMaxWidth(),
-            placeholder = { Text("Например, ПМИ21", color = palette.textMuted) },
+            placeholder = {
+                val hint = when (selectedCategory) {
+                    ScheduleCategory.Teachers -> "Фамилия преподавателя"
+                    ScheduleCategory.Rooms -> "Номер кабинета"
+                    null -> "Например, ПМИ21"
+                }
+                Text(hint, color = palette.textMuted)
+            },
             leadingIcon = { Icon(Icons.Rounded.Search, null, tint = palette.accent) },
             singleLine = true,
             shape = RoundedCornerShape(16.dp),
@@ -128,15 +163,27 @@ fun OnboardingScreen(vm: ScheduleViewModel) {
             ),
         )
 
-        if (query.isBlank()) {
+        if (search.isEmpty()) {
             Spacer(Modifier.height(14.dp))
             LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (recent.isNotEmpty()) {
+                    item {
+                        FacultyChip("Недавние", selectedCategory == null && facultyId == RECENT_GROUPS) {
+                            category = null
+                            facultyId = RECENT_GROUPS
+                        }
+                    }
+                }
+                items(ScheduleCategory.entries) { directoryType ->
+                    FacultyChip(directoryType.title, selectedCategory == directoryType) {
+                        category = directoryType
+                    }
+                }
                 items(FACULTIES) { faculty ->
-                    FacultyChip(
-                        name = faculty.name,
-                        selected = faculty.id == facultyId,
-                        onClick = { facultyId = faculty.id },
-                    )
+                    FacultyChip(faculty.name, selectedCategory == null && faculty.id == facultyId) {
+                        category = null
+                        facultyId = faculty.id
+                    }
                 }
             }
         }
@@ -144,29 +191,29 @@ fun OnboardingScreen(vm: ScheduleViewModel) {
         Spacer(Modifier.height(16.dp))
 
         when {
-            ui.loadingGroups -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    CircularProgressIndicator(color = palette.accent)
-                    Spacer(Modifier.height(12.dp))
+            showLoading -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                CircularProgressIndicator(color = palette.accent)
+            }
+
+            visibleGroups.isEmpty() && visibleEntries.isEmpty() ->
+                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     Text(
-                        "Загружаем список групп",
-                        style = MaterialTheme.typography.bodyMedium,
+                        if (error) "Не удалось загрузить список · нажмите, чтобы повторить"
+                        else if (search.isEmpty()) "Список пуст" else "Ничего не нашлось",
+                        modifier = if (error) Modifier.clickable { request += 1 } else Modifier,
+                        style = MaterialTheme.typography.bodyLarge,
                         color = palette.textMuted,
                     )
                 }
-            }
-
-            shown.isEmpty() -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                Text(
-                    if (query.isBlank()) "Групп не найдено" else "Ничего не нашлось",
-                    style = MaterialTheme.typography.bodyLarge,
-                    color = palette.textMuted,
-                )
-            }
 
             else -> LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                items(shown, key = { it.id }) { group ->
-                    GroupRow(group, showFaculty = query.isNotBlank()) { vm.chooseGroup(group) }
+                items(visibleGroups, key = { it.id }) { group ->
+                    val detail = group.facultyName.takeIf { search.isNotEmpty() }
+                    PickerRow(group.name, detail) { vm.chooseGroup(group) }
+                }
+                items(visibleEntries, key = { it.cacheId }) { entry ->
+                    val detail = entry.section.takeIf { entry.category == ScheduleCategory.Rooms }
+                    PickerRow(entry.name, detail) { vm.chooseSchedule(entry) }
                 }
             }
         }
@@ -193,7 +240,7 @@ private fun FacultyChip(name: String, selected: Boolean, onClick: () -> Unit) {
 }
 
 @Composable
-private fun GroupRow(group: Group, showFaculty: Boolean, onClick: () -> Unit) {
+private fun PickerRow(name: String, detail: String?, onClick: () -> Unit) {
     val palette = LocalPalette.current
     Card(
         modifier = Modifier.fillMaxWidth().clickable(onClick = onClick),
@@ -205,13 +252,13 @@ private fun GroupRow(group: Group, showFaculty: Boolean, onClick: () -> Unit) {
         ) {
             Column(Modifier.weight(1f)) {
                 Text(
-                    group.name,
+                    name,
                     style = MaterialTheme.typography.titleMedium,
                     color = palette.textPrimary,
                 )
-                if (showFaculty) {
+                if (!detail.isNullOrBlank()) {
                     Text(
-                        group.facultyName,
+                        detail,
                         style = MaterialTheme.typography.bodyMedium,
                         color = palette.textMuted,
                     )

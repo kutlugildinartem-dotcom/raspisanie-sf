@@ -14,11 +14,11 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
-import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.itemsIndexed
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -57,7 +57,7 @@ data class LayoutData(
     val today: LocalDate,
     val nowMinutes: Int,
     val timeRange: Boolean = false,
-    val onLessonClick: (LocalDate, Lesson) -> Unit,
+    val onLessonClick: ((LocalDate, Lesson) -> Unit)?,
 ) {
     /**
      * Запись именно этой пары. Строки из старой базы лежат с номером 0 —
@@ -102,7 +102,7 @@ fun DayLayout(date: LocalDate, day: DaySchedule?, data: LayoutData, loading: Boo
         contentPadding = SidePadding,
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        items(lessons, key = { it.number }) { lesson ->
+        itemsIndexed(lessons, key = { index, lesson -> "${lesson.number}-$index" }) { _, lesson ->
             LessonEntry(date, lesson, data)
         }
     }
@@ -119,8 +119,16 @@ fun DayLayout(date: LocalDate, day: DaySchedule?, data: LayoutData, loading: Boo
  * естественнее смотреть с начала.
  */
 @Composable
-fun FeedLayout(days: List<DaySchedule>, data: LayoutData, weekMonday: LocalDate) {
-    val withLessons = remember(days, weekMonday) { fullWeek(days, weekMonday) }
+fun FeedLayout(
+    days: List<DaySchedule>,
+    data: LayoutData,
+    weekMonday: LocalDate,
+    selectedDate: LocalDate,
+    scrollRequest: Int,
+) {
+    val withLessons = remember(days, weekMonday, selectedDate) {
+        fullWeek(days, weekMonday, includeDay = selectedDate)
+    }
 
     if (withLessons.isEmpty()) {
         Column(Modifier.padding(horizontal = 20.dp)) { EmptyDayCard("Нет расписания на эту неделю") }
@@ -130,15 +138,9 @@ fun FeedLayout(days: List<DaySchedule>, data: LayoutData, weekMonday: LocalDate)
     val listState = androidx.compose.foundation.lazy.rememberLazyListState()
     val headerIndex = remember(withLessons) { headerIndices(withLessons) }
 
-    // Ключ включает сами дни, а не только понедельник: при первом открытии
-    // экрана данные недели ещё пусты (кеш читается асинхронно), и если
-    // держать эффект только на weekMonday, который уже верен с самого начала,
-    // прокрутка выполнится по пустому списку и второй раз не перезапустится,
-    // когда данные наконец придут.
-    LaunchedEffect(weekMonday, withLessons) {
-        if (weekMonday != ru.uust.schedule.data.repo.ScheduleRepository.mondayOf(data.today)) return@LaunchedEffect
-        val target = headerIndex.keys.filter { it >= data.today }.minOrNull() ?: return@LaunchedEffect
-        headerIndex[target]?.let { listState.scrollToItem(it) }
+    val scrollIndex = headerIndex[selectedDate]
+    LaunchedEffect(selectedDate, scrollRequest, scrollIndex != null) {
+        scrollIndex?.let { listState.scrollToItem(it) }
     }
 
     LazyColumn(
@@ -155,7 +157,7 @@ fun FeedLayout(days: List<DaySchedule>, data: LayoutData, weekMonday: LocalDate)
             if (day.realLessons.isEmpty()) {
                 item(key = "e-${day.isoDate}") { NoClassesRow() }
             }
-            items(day.realLessons, key = { "${day.isoDate}-${it.number}" }) { lesson ->
+            itemsIndexed(day.realLessons, key = { index, lesson -> "${day.isoDate}-${lesson.number}-$index" }) { _, lesson ->
                 LessonEntry(date, lesson, data)
             }
         }
@@ -182,14 +184,20 @@ internal fun headerIndices(days: List<DaySchedule>): Map<LocalDate, Int> {
  * выходные), достраиваются пустыми. Воскресенье — только если в нём есть
  * пары. Пустой список значит, что неделя ещё не загружена вовсе.
  */
-internal fun fullWeek(days: List<DaySchedule>, monday: LocalDate): List<DaySchedule> {
+internal fun fullWeek(
+    days: List<DaySchedule>,
+    monday: LocalDate,
+    includeDay: LocalDate? = null,
+): List<DaySchedule> {
     if (days.isEmpty()) return emptyList()
     val byDate = days.associateBy { it.isoDate }
     return (0..6).mapNotNull { offset ->
         val date = monday.plusDays(offset.toLong())
         val day = byDate[date.toString()]
             ?: DaySchedule(isoDate = date.toString(), dayName = "", lessons = emptyList())
-        if (date.dayOfWeek == java.time.DayOfWeek.SUNDAY && day.realLessons.isEmpty()) null else day
+        if (date.dayOfWeek == java.time.DayOfWeek.SUNDAY && date != includeDay && day.realLessons.isEmpty()) {
+            null
+        } else day
     }
 }
 
@@ -200,8 +208,16 @@ internal fun fullWeek(days: List<DaySchedule>, monday: LocalDate): List<DaySched
  * важно видеть неделю целиком, иначе смысл двух колонок теряется.
  */
 @Composable
-fun GridLayout(days: List<DaySchedule>, data: LayoutData, weekMonday: LocalDate) {
-    val withLessons = remember(days, weekMonday) { fullWeek(days, weekMonday) }
+fun GridLayout(
+    days: List<DaySchedule>,
+    data: LayoutData,
+    weekMonday: LocalDate,
+    selectedDate: LocalDate,
+    scrollRequest: Int,
+) {
+    val withLessons = remember(days, weekMonday, selectedDate) {
+        fullWeek(days, weekMonday, includeDay = selectedDate)
+    }
 
     if (withLessons.isEmpty()) {
         Column(Modifier.padding(horizontal = 20.dp)) { EmptyDayCard("Нет расписания на эту неделю") }
@@ -211,12 +227,9 @@ fun GridLayout(days: List<DaySchedule>, data: LayoutData, weekMonday: LocalDate)
     val gridState = androidx.compose.foundation.lazy.grid.rememberLazyGridState()
     val headerIndex = remember(withLessons) { headerIndices(withLessons) }
 
-    // См. комментарий в FeedLayout — ключ на withLessons нужен из-за гонки
-    // с асинхронной загрузкой кеша при первом открытии экрана.
-    LaunchedEffect(weekMonday, withLessons) {
-        if (weekMonday != ru.uust.schedule.data.repo.ScheduleRepository.mondayOf(data.today)) return@LaunchedEffect
-        val target = headerIndex.keys.filter { it >= data.today }.minOrNull() ?: return@LaunchedEffect
-        headerIndex[target]?.let { gridState.scrollToItem(it) }
+    val scrollIndex = headerIndex[selectedDate]
+    LaunchedEffect(selectedDate, scrollRequest, scrollIndex != null) {
+        scrollIndex?.let { gridState.scrollToItem(it) }
     }
 
     LazyVerticalGrid(
@@ -235,7 +248,7 @@ fun GridLayout(days: List<DaySchedule>, data: LayoutData, weekMonday: LocalDate)
             if (day.realLessons.isEmpty()) {
                 item(key = "e-${day.isoDate}", span = { GridItemSpan(maxLineSpan) }) { NoClassesRow() }
             }
-            items(day.realLessons, key = { "${day.isoDate}-${it.number}" }) { lesson ->
+            itemsIndexed(day.realLessons, key = { index, lesson -> "${day.isoDate}-${lesson.number}-$index" }) { _, lesson ->
                 val note = data.notes[lesson.subject]
                 LessonCard(
                     lesson = lesson,
@@ -248,7 +261,7 @@ fun GridLayout(days: List<DaySchedule>, data: LayoutData, weekMonday: LocalDate)
                     dueText = data.dueTextFor(date, lesson),
                     compact = true,
                     timeRange = data.timeRange,
-                    onClick = { data.onLessonClick(date, lesson) },
+                    onClick = data.onLessonClick?.let { onClick -> { onClick(date, lesson) } },
                 )
             }
         }
@@ -335,7 +348,7 @@ private fun LessonEntry(date: LocalDate, lesson: Lesson, data: LayoutData) {
         record = data.recordFor(date, lesson),
         dueText = data.dueTextFor(date, lesson),
         timeRange = data.timeRange,
-        onClick = { data.onLessonClick(date, lesson) },
+        onClick = data.onLessonClick?.let { onClick -> { onClick(date, lesson) } },
     )
 }
 

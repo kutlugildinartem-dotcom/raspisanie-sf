@@ -3,11 +3,17 @@ package ru.uust.schedule.ui
 import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import ru.uust.schedule.data.local.AttachmentEntity
@@ -27,6 +33,8 @@ import ru.uust.schedule.domain.DayLogic
 import ru.uust.schedule.domain.DaySchedule
 import ru.uust.schedule.domain.Group
 import ru.uust.schedule.domain.HomeworkItem
+import ru.uust.schedule.domain.ScheduleCategory
+import ru.uust.schedule.domain.ScheduleEntry
 import ru.uust.schedule.widget.WidgetUpdater
 import ru.uust.schedule.work.SyncScheduler
 import java.time.LocalDate
@@ -47,57 +55,82 @@ class ScheduleViewModel(app: Application) : AndroidViewModel(app) {
     private val _ui = MutableStateFlow(UiState())
     val ui: StateFlow<UiState> = _ui.asStateFlow()
 
+    private val _externalSchedule = MutableStateFlow<ScheduleEntry?>(null)
+    val externalSchedule = _externalSchedule.asStateFlow()
+    private val _pickerOpen = MutableStateFlow(false)
+    val pickerOpen = _pickerOpen.asStateFlow()
+
     private var dateInitialized = false
+    private var refreshJob: Job? = null
+    private var refreshingId = 0
+    private var calendarJob: Job? = null
+    private val directories = mutableMapOf<ScheduleCategory, List<ScheduleEntry>>()
 
     init {
         viewModelScope.launch {
-            // Первый выбранный день подчиняется тому же правилу, что и виджет.
             settings.collect { s ->
                 if (!dateInitialized && s.groupId != 0) {
                     dateInitialized = true
-                    _selectedDate.value = DayLogic.defaultDate(LocalDateTime.now(), s.switchHour)
-                    refresh(silent = true)
+                    if (_externalSchedule.value == null) {
+                        _selectedDate.value = DayLogic.defaultDate(LocalDateTime.now(), s.switchHour)
+                        refresh(silent = true)
+                    }
                 }
             }
         }
         viewModelScope.launch {
-            combine(settings, _selectedDate) { s, date -> s.groupId to date }
-                .collect { (groupId, date) -> loadDay(groupId, date) }
+            val groupIds = settings.map { it.groupId }.distinctUntilChanged()
+            combine(groupIds, _selectedDate, _externalSchedule) { groupId, date, entry ->
+                Triple(entry?.cacheId ?: groupId, date, entry)
+            }.collectLatest { (id, date, entry) ->
+                if (id == 0) return@collectLatest
+                val monday = ScheduleRepository.mondayOf(date)
+                loadDay(id, date)
+                coroutineScope {
+                    launch {
+                        try {
+                            repo.ensureWeekLoaded(id, monday, entry)
+                        } catch (error: CancellationException) {
+                            throw error
+                        } catch (error: Exception) {
+                            if (_ui.value.weekDays.isEmpty()) {
+                                _ui.value = _ui.value.copy(error = "Не удалось загрузить расписание")
+                            }
+                        }
+                    }
+                    repo.weekFlow(id, monday).collect { days ->
+                        _ui.value = _ui.value.copy(
+                            day = days.firstOrNull { it.isoDate == date.toString() },
+                            weekDays = days,
+                        )
+                        if (_ui.value.calendarOpen) loadCounts(id, _ui.value.calendarMonth)
+                    }
+                }
+            }
         }
     }
 
-    private suspend fun loadDay(groupId: Int, date: LocalDate) {
-        if (groupId == 0) return
-        val day = repo.cachedDay(groupId, date)
-        val notes = repo.notes(groupId)
-        val records = repo.recordsFor(groupId, date)
+    private suspend fun loadDay(id: Int, date: LocalDate) {
+        if (id == 0) return
+        val monday = ScheduleRepository.mondayOf(date)
+        val days = repo.cachedWeek(id, monday)
+        val notes = if (id > 0) repo.notes(id) else emptyMap()
+        val records = if (id > 0) repo.recordsFor(id, date) else emptyMap()
+        val rangeRecords = if (id > 0) {
+            repo.recordsBetween(id, monday.minusWeeks(1), monday.plusWeeks(2))
+        } else emptyMap()
+        if (id != visibleScheduleId() || date != _selectedDate.value) return
         _ui.value = _ui.value.copy(
-            day = day,
+            day = days.firstOrNull { it.isoDate == date.toString() },
             notes = notes,
             records = records,
-            weekMonday = ScheduleRepository.mondayOf(date),
+            weekMonday = monday,
+            weekDays = days,
+            rangeRecords = rangeRecords,
         )
-        // Недельные режимы рисуют сразу неделю — держим её загруженной.
-        loadWeek(groupId, ScheduleRepository.mondayOf(date))
     }
 
-    /**
-     * Дни недели, показываемой в ленте и сетке, плюс записи вокруг неё.
-     * Записи берутся с запасом: карточки соседних дней тоже должны знать
-     * про домашку, когда пользователь листает неделю.
-     */
-    private suspend fun loadWeek(groupId: Int, monday: LocalDate) {
-        _ui.value = _ui.value.copy(
-            weekDays = repo.daysBetween(groupId, monday, monday.plusDays(6)),
-            rangeRecords = repo.recordsBetween(
-                groupId, monday.minusWeeks(1), monday.plusWeeks(2),
-            ),
-        )
-        repo.ensureWeekLoaded(groupId, monday)
-        _ui.value = _ui.value.copy(
-            weekDays = repo.daysBetween(groupId, monday, monday.plusDays(6)),
-        )
-    }
+    private fun visibleScheduleId(): Int = _externalSchedule.value?.cacheId ?: settings.value.groupId
 
     /**
      * Листание недели в «Ленте» и «Двух колонках».
@@ -120,7 +153,15 @@ class ScheduleViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun selectDate(date: LocalDate) {
-        _selectedDate.value = DayLogic.skipSunday(date)
+        _selectedDate.value = date
+    }
+
+    fun pickCalendarDate(date: LocalDate) {
+        selectDate(date)
+        _ui.value = _ui.value.copy(
+            calendarOpen = false,
+            dateScrollRequest = _ui.value.dateScrollRequest + 1,
+        )
     }
 
     private val _openScheduleRequests = kotlinx.coroutines.flow.MutableStateFlow(0)
@@ -134,61 +175,84 @@ class ScheduleViewModel(app: Application) : AndroidViewModel(app) {
      */
     fun openDateFromNotification(date: LocalDate) {
         dateInitialized = true
-        _selectedDate.value = DayLogic.skipSunday(date)
+        _externalSchedule.value = null
+        _pickerOpen.value = false
+        pickCalendarDate(date)
         _openScheduleRequests.value += 1
     }
 
-    /** Подтягивает текущую и следующую неделю. [silent] — не показывать спиннер, если кеш уже есть. */
-    fun refresh(silent: Boolean = false, force: Boolean = false) {
-        val groupId = settings.value.groupId
-        if (groupId == 0) return
-        viewModelScope.launch {
-            if (!force && silent && !repo.isStale(groupId)) {
-                loadDay(groupId, _selectedDate.value)
-                return@launch
-            }
-            _ui.value = _ui.value.copy(loading = true, error = null)
-            runCatching { repo.syncWeeks(groupId, listOf(-1, 0, 1)) }
-                .onSuccess {
-                    _ui.value = _ui.value.copy(loading = false, error = null)
-                    loadDay(groupId, _selectedDate.value)
+    fun refresh(silent: Boolean = false) =
+        refreshSchedule(visibleScheduleId(), _externalSchedule.value, silent)
+
+    private fun refreshSchedule(id: Int, entry: ScheduleEntry?, silent: Boolean) {
+        if (id == 0 || (refreshingId == id && refreshJob?.isActive == true)) return
+        refreshJob?.cancel()
+        refreshingId = id
+        refreshJob = viewModelScope.launch {
+            val showLoading = !silent || _ui.value.weekDays.isEmpty()
+            _ui.value = _ui.value.copy(loading = showLoading, error = null)
+            try {
+                val visibleWeek = ScheduleRepository.weekOffset(_selectedDate.value)
+                repo.syncWeeks(id, listOf(visibleWeek, 0, 1), entry)
+                if (entry == null) {
                     WidgetUpdater.updateAll(getApplication())
+                    if (store.current().notificationsEnabled) {
+                        ru.uust.schedule.work.LessonNotifier.rescheduleToday(getApplication())
+                    }
                 }
-                .onFailure { e ->
-                    _ui.value = _ui.value.copy(
-                        loading = false,
-                        error = e.message ?: "Не удалось загрузить расписание",
-                    )
-                    loadDay(groupId, _selectedDate.value)
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                if (!silent || _ui.value.weekDays.isEmpty()) {
+                    _ui.value = _ui.value.copy(error = error.message ?: "Не удалось загрузить расписание")
                 }
+            } finally {
+                if (refreshingId == id) _ui.value = _ui.value.copy(loading = false)
+            }
         }
     }
 
-    // --- выбор группы ---
+    // --- выбор расписания ---
 
-    fun loadGroupCatalog() {
-        viewModelScope.launch {
-            _ui.value = _ui.value.copy(loadingGroups = true)
-            runCatching { repo.ensureGroupsLoaded() }
-            _ui.value = _ui.value.copy(loadingGroups = false)
-        }
+    suspend fun groups(): List<Group> {
+        repo.ensureGroupsLoaded()
+        return repo.allGroups()
     }
 
-    fun groupsOfFaculty(facultyId: Int, onResult: (List<Group>) -> Unit) {
-        viewModelScope.launch { onResult(repo.groupsOfFaculty(facultyId)) }
-    }
-
-    fun searchGroups(query: String, onResult: (List<Group>) -> Unit) {
-        viewModelScope.launch { onResult(repo.searchGroups(query)) }
-    }
+    suspend fun directory(category: ScheduleCategory): List<ScheduleEntry> =
+        directories[category] ?: repo.directory(category).also { directories[category] = it }
 
     fun chooseGroup(group: Group) {
         viewModelScope.launch {
-            store.update { it.copy(groupId = group.id, groupName = group.name, onboarded = true) }
-            _selectedDate.value = DayLogic.defaultDate(LocalDateTime.now(), settings.value.switchHour)
-            refresh(force = true)
+            store.update { current ->
+                val previous = current.groupId.takeIf { it != 0 }?.let {
+                    Group(it, current.groupName, 0, "")
+                }
+                val recent = (listOf(group) + current.recentGroups + listOfNotNull(previous))
+                    .distinctBy { it.id }.take(8)
+                current.copy(groupId = group.id, groupName = group.name, onboarded = true, recentGroups = recent)
+            }
+            dateInitialized = true
+            _externalSchedule.value = null
+            resetVisibleSchedule(settings.value.switchHour)
+            _pickerOpen.value = false
+            refreshSchedule(group.id, entry = null, silent = true)
             SyncScheduler.schedule(getApplication())
         }
+    }
+
+    fun chooseSchedule(entry: ScheduleEntry) {
+        dateInitialized = true
+        _externalSchedule.value = entry
+        resetVisibleSchedule(settings.value.switchHour)
+        _pickerOpen.value = false
+        refresh(silent = true)
+    }
+
+    private fun resetVisibleSchedule(switchHour: Int) {
+        calendarJob?.cancel()
+        _ui.value = UiState()
+        _selectedDate.value = DayLogic.defaultDate(LocalDateTime.now(), switchHour)
     }
 
     // --- обновления ---
@@ -206,10 +270,9 @@ class ScheduleViewModel(app: Application) : AndroidViewModel(app) {
 
     fun dismissUpdate() = UpdateManager.dismiss(getApplication())
 
-    /** Возврат к выбору группы. Кеш расписания не трогаем — он ещё пригодится при возврате. */
-    fun changeGroup() {
-        viewModelScope.launch { store.update { it.copy(onboarded = false) } }
-    }
+    fun changeGroup() { _pickerOpen.value = true }
+
+    fun dismissPicker() { _pickerOpen.value = false }
 
     // --- тема ---
 
@@ -482,27 +545,33 @@ class ScheduleViewModel(app: Application) : AndroidViewModel(app) {
 
     fun showMonth(month: YearMonth) {
         _ui.value = _ui.value.copy(calendarMonth = month)
-        val groupId = settings.value.groupId
-        if (groupId == 0) return
-        viewModelScope.launch {
-            // Сначала показываем то, что уже в кеше, и только потом идём в сеть:
-            // иначе календарь открывался бы пустым на время запроса.
-            loadCounts(groupId, month)
-            repo.ensureMonthLoaded(groupId, month.atDay(1))
-            loadCounts(groupId, month)
+        val id = visibleScheduleId()
+        if (id == 0) return
+        val entry = _externalSchedule.value
+        calendarJob?.cancel()
+        calendarJob = viewModelScope.launch {
+            loadCounts(id, month)
+            try {
+                repo.ensureMonthLoaded(id, month.atDay(1), entry)
+            } catch (error: CancellationException) {
+                throw error
+            } catch (_: Exception) {
+                // Keep the previously loaded days available if the site is unreachable.
+            }
+            loadCounts(id, month)
         }
     }
 
-    private suspend fun loadCounts(groupId: Int, month: YearMonth) {
-        val counts = repo.lessonCounts(groupId, month.atDay(1), month.atEndOfMonth())
-        _ui.value = _ui.value.copy(lessonCounts = _ui.value.lessonCounts + counts)
+    private suspend fun loadCounts(id: Int, month: YearMonth) {
+        val counts = repo.lessonCounts(id, month.atDay(1), month.atEndOfMonth())
+        if (id != visibleScheduleId() || month != _ui.value.calendarMonth) return
+        _ui.value = _ui.value.copy(lessonCounts = counts)
     }
 
     data class UiState(
         val day: DaySchedule? = null,
         val notes: Map<String, SubjectNoteEntity> = emptyMap(),
         val loading: Boolean = false,
-        val loadingGroups: Boolean = false,
         val error: String? = null,
         val records: Map<RecordKey, LessonRecordEntity> = emptyMap(),
         val weekDays: List<DaySchedule> = emptyList(),
@@ -510,6 +579,7 @@ class ScheduleViewModel(app: Application) : AndroidViewModel(app) {
         val rangeRecords: Map<RecordKey, LessonRecordEntity> = emptyMap(),
         val attachments: List<AttachmentEntity> = emptyList(),
         val calendarOpen: Boolean = false,
+        val dateScrollRequest: Int = 0,
         val calendarMonth: YearMonth = YearMonth.now(),
         val lessonCounts: Map<LocalDate, Int> = emptyMap(),
     )

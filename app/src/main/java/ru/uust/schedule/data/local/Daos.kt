@@ -25,10 +25,6 @@ interface ScheduleDao {
     @Query("SELECT * FROM days WHERE groupId = :groupId ORDER BY isoDate")
     fun allDaysFlow(groupId: Int): Flow<List<DayEntity>>
 
-    /** Свежесть кеша: когда последний раз обновляли этот диапазон. */
-    @Query("SELECT MIN(fetchedAt) FROM days WHERE groupId = :groupId AND isoDate BETWEEN :from AND :to")
-    suspend fun oldestFetchedAt(groupId: Int, from: String, to: String): Long?
-
     @Query("DELETE FROM days WHERE isoDate < :before")
     suspend fun pruneOlderThan(before: String)
 }
@@ -39,14 +35,8 @@ interface GroupDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertAll(groups: List<GroupEntity>)
 
-    @Query("SELECT * FROM groups WHERE facultyId = :facultyId ORDER BY name")
-    suspend fun byFaculty(facultyId: Int): List<GroupEntity>
-
-    @Query("SELECT * FROM groups WHERE name LIKE '%' || :q || '%' ORDER BY name LIMIT 50")
-    suspend fun search(q: String): List<GroupEntity>
-
-    @Query("SELECT * FROM groups WHERE id = :id LIMIT 1")
-    suspend fun byId(id: Int): GroupEntity?
+    @Query("SELECT * FROM groups ORDER BY name")
+    suspend fun all(): List<GroupEntity>
 
     @Query("SELECT COUNT(*) FROM groups")
     suspend fun count(): Int

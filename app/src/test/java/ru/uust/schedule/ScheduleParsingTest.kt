@@ -22,6 +22,7 @@ import ru.uust.schedule.domain.HomeworkItem
 import ru.uust.schedule.domain.DaySchedule
 import ru.uust.schedule.ui.screens.headerIndices
 import ru.uust.schedule.domain.Lesson
+import ru.uust.schedule.domain.ScheduleCategory
 import java.time.LocalDate
 import java.time.LocalDateTime
 
@@ -126,6 +127,39 @@ class ScheduleParsingTest {
         assertEquals(6, week.days.size)
         assertEquals("2026-09-28", week.days.first().isoDate)
         assertEquals("2026-10-03", week.days.last().isoDate)
+    }
+
+    @Test
+    fun `преподаватели и кабинеты используют свои параметры справочника и расписания`() {
+        server.enqueue(MockResponse().setBody("""<div onclick="getTeachers(5)">Д</div>"""))
+        server.enqueue(MockResponse().setBody(
+            """<div class="prep_name" onclick="getShedule(1,1,22,0)">Денисова А.В.</div>""",
+        ))
+        server.enqueue(MockResponse().setBody("""<div onclick="getRooms(7)">Главный корпус</div>"""))
+        server.enqueue(MockResponse().setBody(
+            """<div class="prep_name" onclick="getShedule(1,3,22,0)">205</div>""",
+        ))
+
+        val teacherSection = api.getDirectorySections(ScheduleCategory.Teachers).single()
+        val teacher = api.getDirectoryEntries(ScheduleCategory.Teachers, teacherSection.first, teacherSection.second).single()
+        val roomSection = api.getDirectorySections(ScheduleCategory.Rooms).single()
+        val room = api.getDirectoryEntries(ScheduleCategory.Rooms, roomSection.first, roomSection.second).single()
+
+        assertEquals("/php/getList.php?prepList=1", server.takeRequest().path)
+        assertEquals("/php/getList.php?letter=5", server.takeRequest().path)
+        assertEquals("/php/getList.php?korpuses=1", server.takeRequest().path)
+        assertEquals("/php/getList.php?korpus=7", server.takeRequest().path)
+        assertEquals("Денисова А.В.", teacher.name)
+        assertEquals("Главный корпус", room.section)
+        assertTrue(teacher.cacheId != room.cacheId)
+
+        for (entry in listOf(teacher, room)) {
+            server.enqueue(MockResponse().setBody(fixture("schedule_pmi21.html")))
+            assertEquals(6, api.getWeek(entry.id, 0, entry.type).days.size)
+            val request = server.takeRequest()
+            assertEquals("type=${entry.type}&id=22&week=0", request.body.readUtf8())
+            assertEquals("no-cache", request.getHeader("Cache-Control"))
+        }
     }
 
     @Test
